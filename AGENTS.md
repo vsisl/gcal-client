@@ -45,7 +45,10 @@ Made by the owner; do not reopen them without being asked.
   review before it is merged, however small it is:
   1. CI must be green.
   2. Run a Codex review of the pull request's diff (read-only; Codex has no network
-     access, so it only writes the review).
+     access, so it only writes the review), with the most capable model Codex offers
+     at the deepest reasoning (`codex debug models` lists them; in November 2026
+     `codex exec -m gpt-6.2-astra -c model_reasoning_effort=max -s read-only`, with
+     stdin from `/dev/null`, or it waits for input).
   3. Post the review, as Codex wrote it, as a comment on the pull request.
   4. Fix each finding on the branch, or file it as a GitHub issue if it is to wait, and
      answer on the pull request with what was done about each.
