@@ -85,8 +85,10 @@ To be sent once steps 1–4 above are done, as a reply to the e-mail of 2026-11-
 > Thank you for the checklist. We have gone through it and updated the request:
 >
 > - Scopes: each scope's reason now says which feature uses it and why a narrower one
->   is not used. All scopes are used by released features; contacts, other contacts,
->   the directory and the profile picture are optional and asked for incrementally.
+>   is not used. Every scope is used by a feature of the build shown in the video. The
+>   first sign-in asks for the calendar, contacts, other contacts and profile picture
+>   together, and each but the calendar can be left unticked; the directory is asked
+>   for only when the user turns it on in the settings.
 > - Demo video (new link in the request): the consent page with every scope shown, each
 >   write (create, edit, move, delete an event; add and remove a calendar) followed by
 >   the same change in Google Calendar on the web, the contact and other-contact
