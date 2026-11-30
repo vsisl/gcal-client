@@ -68,13 +68,16 @@ event, because you asked for it; Google then handles it as for any event.
   app's settings. It is kept until you remove the account from the app, and kept up to
   date with Google meanwhile: what you delete at Google is deleted from the copy at the
   next sync.
-- **Each account's sign-in**, in the keyring, until you remove the account from the app
-  or take back its access at Google.
-- **Names, addresses and pictures** from your contacts or directory, and your accounts'
-  pictures, are never written to disk. Names and addresses are shown as suggestions and
-  forgotten; only an address you choose becomes part of the event you are editing, at
-  Google. Pictures are kept in the app's memory while it runs, so that each is fetched
-  once, and are gone when it is closed.
+- **Each account's sign-in**, in the keyring, until you remove the account from the app.
+  Taking back the app's access at Google makes the stored sign-in useless at once, but
+  does not delete it from your computer: "Remove account" does.
+- **Suggestions and pictures** from your contacts or directory, and your accounts'
+  pictures, are never written to disk. Suggested names and addresses are shown while you
+  type and forgotten. Pictures are kept in the app's memory while it runs, so that each
+  is fetched once, and are gone when it is closed.
+- **A guest you choose** from the suggestions becomes part of the event, like a guest
+  you type yourself: their name and address are saved with the event at Google, and so
+  in the copy of your calendars on your computer.
 
 To delete your data:
 
@@ -86,7 +89,8 @@ To delete your data:
   ones to delete.
 - Your own sign-in key, if you made one, is in `~/.config/gcal-client/client.toml`.
 - You can take back the app's access at any time in your Google Account, under
-  "Third-party apps & services".
+  "Third-party apps & services". The app can then no longer reach that account; remove
+  the account in the app as well to delete its sign-in and its copy of your calendars.
 
 ## Limited Use
 
