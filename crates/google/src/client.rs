@@ -195,12 +195,21 @@ fn people_in(answer: &Value) -> Vec<Person> {
     let mut people = Vec::new();
     for person in wrapped.chain(bare) {
         let name = person["names"][0]["displayName"].as_str().unwrap_or("");
-        for address in person["emailAddresses"].as_array().into_iter().flatten() {
+        let addresses = person["emailAddresses"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        for address in addresses {
             if let Some(email) = address["value"].as_str() {
+                // The picture is the one of the record's own address. Another address on
+                // the same record may be an account of its own with a picture of its own
+                // (someone's private address on their directory profile): it gets a
+                // letter rather than a picture that is not its own.
+                let own_address =
+                    addresses.len() == 1 || address["metadata"]["primary"].as_bool() == Some(true);
                 people.push(Person {
                     name: name.to_owned(),
                     email: email.to_owned(),
-                    photo: photo_in(person),
+                    photo: own_address.then(|| photo_in(person)).flatten(),
                 });
             }
         }
@@ -1268,6 +1277,41 @@ mod tests {
         assert_eq!(
             found[0].photo.as_deref(),
             Some("https://lh3.googleusercontent.com/ann")
+        );
+    }
+
+    #[test]
+    fn a_picture_goes_only_with_the_records_own_address() {
+        // A directory profile with the person's private address beside the work one.
+        let answer = json!({"people": [{
+            "names": [{"displayName": "Ann Lee"}],
+            "emailAddresses": [
+                {"value": "ann@work.example", "metadata": {"primary": true}},
+                {"value": "ann.lee@gmail.example", "metadata": {}}
+            ],
+            "photos": [{"url": "https://lh3.googleusercontent.com/work"}]
+        }, {
+            // One address only: it is the record's own, marked or not.
+            "emailAddresses": [{"value": "bob@x.org"}],
+            "photos": [{"url": "https://lh3.googleusercontent.com/bob"}]
+        }]});
+        let found: Vec<(String, Option<String>)> = people_in(&answer)
+            .into_iter()
+            .map(|person| (person.email, person.photo))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (
+                    "ann@work.example".to_owned(),
+                    Some("https://lh3.googleusercontent.com/work".to_owned())
+                ),
+                ("ann.lee@gmail.example".to_owned(), None),
+                (
+                    "bob@x.org".to_owned(),
+                    Some("https://lh3.googleusercontent.com/bob".to_owned())
+                ),
+            ]
         );
     }
 
