@@ -16,18 +16,17 @@ pub const PICTURE_SIZE: u32 = 96;
 /// other people's profiles; one claiming to be huge is not worth the memory.
 const MAX_SIDE: u32 = 2048;
 
+/// The most memory decoding one picture may take, in bytes: room for the largest
+/// picture decoded (`MAX_SIDE` a side, four bytes a pixel) and little more. A small
+/// file can claim far more, in a compressed colour profile for example, and the
+/// decoder's own default allows 512 MiB.
+const MAX_DECODING_MEMORY: u64 = 24 << 20;
+
 /// Decodes a downloaded picture into a round one of `PICTURE_SIZE` pixels a side: the
 /// middle square of it, with what lies outside the circle transparent. `None` if it is
 /// not a picture the app can read.
 pub fn round_picture(bytes: &[u8]) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_SIDE);
-    limits.max_image_height = Some(MAX_SIDE);
-    let mut reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
-    reader.limits(limits);
-    let picture = reader.decode().ok()?;
+    let picture = reader(bytes)?.decode().ok()?;
     let side = picture.width().min(picture.height());
     if side == 0 {
         return None;
@@ -56,6 +55,19 @@ pub fn round_picture(bytes: &[u8]) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
         PICTURE_SIZE,
         PICTURE_SIZE,
     ))
+}
+
+/// A reader of a downloaded picture, within the limits above.
+fn reader(bytes: &[u8]) -> Option<ImageReader<Cursor<&[u8]>>> {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(MAX_DECODING_MEMORY);
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(limits);
+    Some(reader)
 }
 
 /// The letter shown for someone without a picture: the first letter of their name, or
@@ -121,6 +133,27 @@ mod tests {
         assert!(round_picture(&[]).is_none());
         // One claiming to be larger than any profile picture is not decoded.
         assert!(round_picture(&png(MAX_SIDE + 1, 1)).is_none());
+    }
+
+    #[test]
+    fn a_small_file_is_not_unpacked_into_much_memory() {
+        use image::ImageEncoder;
+        use image::codecs::png::PngEncoder;
+        // A colour profile of 64 MiB of zeros packs into a few kilobytes.
+        let pixels = RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255]));
+        let mut bytes = Vec::new();
+        let mut encoder = PngEncoder::new(Cursor::new(&mut bytes));
+        encoder.set_icc_profile(vec![0u8; 64 << 20]).unwrap();
+        encoder
+            .write_image(pixels.as_raw(), 4, 4, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        assert!(bytes.len() < 1 << 20, "{} bytes", bytes.len());
+        // The profile is not unpacked (the decoder then leaves it out); the picture
+        // itself is still read.
+        use image::ImageDecoder;
+        let mut decoder = reader(&bytes).unwrap().into_decoder().unwrap();
+        assert_eq!(decoder.icc_profile().unwrap(), None);
+        assert!(round_picture(&bytes).is_some());
     }
 
     #[test]
