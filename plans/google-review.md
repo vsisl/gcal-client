@@ -215,3 +215,5 @@ After verification:
       `~/.config/gcal-client/client.toml` keeps taking precedence, for developers.
       (Not built yet.)
 - [ ] Take the "own key" section out of the README's installation steps.
+- [ ] The first release (`v0.1.0`), decided by the owner on 2026-11-30 to wait for the
+      verification. Until then the README's link to the latest release finds none.
