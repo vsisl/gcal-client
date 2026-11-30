@@ -44,8 +44,8 @@ about protection and retention.
 1. Merge PR #22 (`release-appimage`) and then the profile pictures (issue #26) into
    `main`, each through its pull request with a Codex review; then switch GitHub Pages
    to `main` (Settings → Pages), so that the new privacy policy is online.
-2. **Data Access**: add `https://www.googleapis.com/auth/userinfo.profile`; replace the
-   reasons with the table below.
+2. ~~**Data Access**: add `https://www.googleapis.com/auth/userinfo.profile`; replace the
+   reasons with the table below.~~ Done 2026-11-30 (the shorter text below).
 3. Record the new video (below, "The second video"), upload it unlisted.
 4. **Verification Center**: update the request with the new reasons and the new video,
    and answer Google's e-mail with the text in "The answer to Google".
@@ -62,6 +62,19 @@ assessment is needed); `userinfo.profile` is not sensitive and needs no reason.
 | `https://www.googleapis.com/auth/contacts.other.readonly` | The same suggestions (name and e-mail address) for people the user has corresponded with but not saved as contacts, as Google Calendar's own guests field offers. Read-only; nothing is stored. Optional. |
 | `https://www.googleapis.com/auth/directory.readonly` | The same suggestions and pictures for colleagues in the user's Google Workspace directory, as Google Calendar offers in a Workspace organisation. Asked for only when the user turns it on in Settings → Permissions, never at sign-in. Read-only; nothing is stored. |
 | `https://www.googleapis.com/auth/userinfo.profile` | The account's own profile picture, shown by each account in the side panel. |
+
+Google's box for the reasons takes 1000 characters, so the table above is too long for
+it. Entered on Data Access on 2026-11-30, with `userinfo.profile` added:
+
+```
+calendar: a desktop replacement for the Calendar website for people with several Google accounts. It shows each account's calendars and lets the user create, edit, move and delete events (incl. recurring), answer invitations, invite guests, add Meet links and add or remove calendars. The roadmap adds creating, deleting and sharing calendars, calendar settings and free/busy, so one full scope instead of a new permission for every feature.
+contacts.readonly: suggests contacts (name, e-mail, picture) while the user types guests, as Calendar does, and shows guests' pictures.
+contacts.other.readonly: the same suggestions for people the user has e-mailed but not saved.
+directory.readonly: the same for colleagues in a Workspace directory; asked for only when the user turns it on in the settings.
+All People API scopes are read-only and optional. Nothing is stored; pictures stay in memory while the app runs.
+```
+
+The table's longer texts are for answering a reviewer's questions by e-mail.
 
 ## The answer to Google
 
