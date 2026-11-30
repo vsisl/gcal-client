@@ -1,7 +1,5 @@
 //! Authenticated access to the Calendar API for one signed-in account.
 
-use std::sync::atomic::Ordering;
-
 use chrono::{DateTime, Utc};
 use reqwest::Method;
 use reqwest::header::IF_MATCH;
@@ -40,9 +38,12 @@ impl ApiError {
     /// (HTTP 429) or failed (HTTP 5xx). A refusal, such as a permission taken back, is
     /// not.
     pub fn is_transient(&self) -> bool {
+        let busy = |status: &u16| *status == 429 || (500..600).contains(status);
         match self {
             ApiError::Http(_) | ApiError::Auth(AuthError::Http(_)) => true,
-            ApiError::Status { status, .. } => *status == 429 || (500..600).contains(status),
+            // Also when it is the sign-in's renewal that Google could not answer.
+            ApiError::Status { status, .. }
+            | ApiError::Auth(AuthError::Rejected { status, .. }) => busy(status),
             _ => false,
         }
     }
@@ -77,16 +78,21 @@ fn photo_in(person: &Value) -> Option<String> {
 /// few kilobytes; the address comes from other people's profiles, so it is not trusted.
 const MAX_PICTURE_BYTES: usize = 1 << 20;
 
-/// Whether a picture's address is one of Google's picture servers. The app talks to
-/// Google only, and the address comes from data other people control.
+/// Whether a picture's address is one of Google's picture servers (`lh3`, `lh4`, ...
+/// `.googleusercontent.com`, where the People API's pictures are), over HTTPS on its
+/// usual port. The app talks to Google only, and the address comes from data other
+/// people control; other services under `googleusercontent.com` (scripts, sites) are
+/// not picture servers and are not asked.
 pub fn picture_address_allowed(address: &str) -> bool {
     let Ok(url) = Url::parse(address) else {
         return false;
     };
-    url.scheme() == "https"
-        && url
-            .host_str()
-            .is_some_and(|host| host.ends_with(".googleusercontent.com"))
+    let picture_server = url.host_str().is_some_and(|host| {
+        host.strip_suffix(".googleusercontent.com")
+            .and_then(|name| name.strip_prefix("lh"))
+            .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+    });
+    url.scheme() == "https" && url.port().is_none() && picture_server
 }
 
 /// The most redirects a picture's download follows, each to one of Google's picture
@@ -97,10 +103,13 @@ const MAX_PICTURE_REDIRECTS: usize = 3;
 /// Google's picture servers (see `picture_address_allowed`): the first address is
 /// checked before asking, and an answer must not lead the app anywhere else, to a
 /// computer on the user's network for example, or away from HTTPS.
+///
+/// An error if the connection cannot be made: then no pictures are fetched, rather than
+/// through a connection that follows redirects anywhere.
 pub fn picture_http_client(
     connect_timeout: std::time::Duration,
     timeout: std::time::Duration,
-) -> reqwest::Client {
+) -> Result<reqwest::Client, reqwest::Error> {
     let redirects = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() <= MAX_PICTURE_REDIRECTS
             && picture_address_allowed(attempt.url().as_str())
@@ -115,7 +124,6 @@ pub fn picture_http_client(
         .timeout(timeout)
         .redirect(redirects)
         .build()
-        .unwrap_or_default()
 }
 
 /// Downloads a profile picture, asking for it at `size` pixels. Pictures are public at
@@ -230,8 +238,10 @@ pub struct GoogleClient {
     endpoints: Endpoints,
     refresh_token: String,
     access: Mutex<Option<Access>>,
-    /// Whether Google has been told to get its search of contacts ready.
-    people_ready: std::sync::atomic::AtomicBool,
+    /// The People API's collections Google has been told to get its search of ready.
+    /// Each is told once: a picture lookup asks one collection, and must not keep the
+    /// others from being told before the first suggestions.
+    people_ready: std::sync::Mutex<Vec<Permission>>,
 }
 
 impl GoogleClient {
@@ -518,9 +528,22 @@ impl GoogleClient {
         ];
         // Google searches contacts in a copy it prepares on request: without this
         // first, empty search it may answer from an old copy, without contacts added
-        // since. Once for each connection; if it fails, the search says why.
-        if !query.is_empty() && !self.people_ready.swap(true, Ordering::Relaxed) {
-            let _ = Box::pin(self.search_people("", sources)).await;
+        // since. Once for each collection and connection; if it fails, the search says
+        // why.
+        if !query.is_empty() {
+            let unready: Vec<Permission> = {
+                let mut ready = self.people_ready.lock().unwrap_or_else(|e| e.into_inner());
+                let unready: Vec<Permission> = sources
+                    .iter()
+                    .copied()
+                    .filter(|source| !ready.contains(source))
+                    .collect();
+                ready.extend(&unready);
+                unready
+            };
+            if !unready.is_empty() {
+                let _ = Box::pin(self.search_people("", &unready)).await;
+            }
         }
         let mut people: Vec<Person> = Vec::new();
         let (mut failure, mut answered) = (None, false);
@@ -539,10 +562,17 @@ impl GoogleClient {
                     answered = true;
                     for person in people_in(&response.json::<Value>().await?) {
                         let known = people
-                            .iter()
-                            .any(|other| other.email.eq_ignore_ascii_case(&person.email));
-                        if !known {
-                            people.push(person);
+                            .iter_mut()
+                            .find(|other| other.email.eq_ignore_ascii_case(&person.email));
+                        match known {
+                            // Found earlier where Google gives no picture (other
+                            // contacts): the first keeps its place, with this picture.
+                            Some(known) => {
+                                if known.photo.is_none() {
+                                    known.photo = person.photo;
+                                }
+                            }
+                            None => people.push(person),
                         }
                     }
                 }
@@ -898,6 +928,12 @@ mod tests {
             "https://googleusercontent.com.example.org/a",
             "https://example.org/lh3.googleusercontent.com/a",
             "https://evilgoogleusercontent.com/a",
+            // Other services under the same name are not picture servers.
+            "https://script.googleusercontent.com/a",
+            "https://lh.googleusercontent.com/a",
+            "https://lh3x.googleusercontent.com/a",
+            // Nor another port.
+            "https://lh3.googleusercontent.com:8443/a",
             "file:///etc/passwd",
             "not an address",
         ] {
@@ -1010,7 +1046,7 @@ mod tests {
             .mount(&server)
             .await;
         let secs = std::time::Duration::from_secs;
-        let http = picture_http_client(secs(5), secs(5));
+        let http = picture_http_client(secs(5), secs(5)).unwrap();
         let answer = fetch_picture(&http, &format!("{}/first", server.uri()), 96).await;
         assert!(answer.is_err());
         let asked = server.received_requests().await.unwrap();
@@ -1160,6 +1196,94 @@ mod tests {
                 "people:searchDirectoryPeople ann",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_picture_lookup_first_does_not_keep_the_other_collections_from_getting_ready() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+        let client = client(&server).await;
+        // An event is opened (a guest's picture is looked up in the contacts) before
+        // the user types a guest's name.
+        client
+            .find_photo("bob@x.org", &[Permission::Contacts])
+            .await
+            .unwrap();
+        let all = [Permission::Contacts, Permission::OtherContacts];
+        client.search_people("an", &all).await.unwrap();
+
+        let asked = server.received_requests().await.unwrap();
+        let searches: Vec<String> = asked
+            .iter()
+            .filter(|r| r.url.path().contains("people-api"))
+            .map(|r| {
+                let query = r.url.query_pairs().find(|(k, _)| k == "query").unwrap().1;
+                format!("{} {query}", r.url.path().rsplit('/').next().unwrap())
+            })
+            .collect();
+        assert_eq!(
+            searches,
+            [
+                "people:searchContacts ",
+                "people:searchContacts bob@x.org",
+                // The other contacts get ready before their first search.
+                "otherContacts:search ",
+                "people:searchContacts an",
+                "otherContacts:search an",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_person_found_twice_keeps_the_picture_of_either() {
+        let server = MockServer::start().await;
+        // Other contacts come first and have no pictures; the directory has one.
+        Mock::given(method("GET"))
+            .and(path("/people-api/otherContacts:search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": [
+                {"person": {"names": [{"displayName": "Ann"}],
+                            "emailAddresses": [{"value": "ann@x.org"}]}}
+            ]})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/people-api/people:searchDirectoryPeople"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"people": [{
+                "names": [{"displayName": "Ann Lee"}],
+                "emailAddresses": [{"value": "Ann@X.org"}],
+                "photos": [{"url": "https://lh3.googleusercontent.com/ann"}]
+            }]})))
+            .mount(&server)
+            .await;
+        let client = client(&server).await;
+        let found = client
+            .search_people("an", &[Permission::OtherContacts, Permission::Directory])
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "Ann");
+        assert_eq!(
+            found[0].photo.as_deref(),
+            Some("https://lh3.googleusercontent.com/ann")
+        );
+    }
+
+    #[test]
+    fn a_renewal_of_the_sign_in_google_could_not_answer_is_transient() {
+        let busy = ApiError::Auth(AuthError::Rejected {
+            status: 503,
+            body: String::new(),
+        });
+        assert!(busy.is_transient());
+        let refused = ApiError::Auth(AuthError::Rejected {
+            status: 400,
+            body: String::new(),
+        });
+        assert!(!refused.is_transient());
+        assert!(!ApiError::Auth(AuthError::Expired).is_transient());
     }
 
     #[tokio::test]
