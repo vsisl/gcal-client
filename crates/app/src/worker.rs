@@ -5,6 +5,7 @@
 //! window's event loop.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -21,6 +22,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Mutex, watch};
 
 use crate::gui::{AppWindow, StatusKind};
+use crate::pictures::{PICTURE_SIZE, round_picture};
 use crate::vault::Vault;
 use crate::{load_config, open_store};
 
@@ -32,6 +34,13 @@ const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const SETTLE_TIME: Duration = Duration::from_secs(3);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// How many people are suggested under a guests field.
+const SHOWN_SUGGESTIONS: usize = 8;
+/// The most pictures looked up at the same time, over all requests: an event can have
+/// hundreds of guests, each lookup is a request or two to Google, and an event opened
+/// again while its lookups run must not start more. Those left out show their letter
+/// and are asked for again the next time they are shown.
+const MAX_PICTURE_LOOKUPS: usize = 40;
 
 #[derive(Debug)]
 pub enum Command {
@@ -61,6 +70,13 @@ pub enum Command {
         account: AccountId,
         query: String,
         serial: i32,
+    },
+    /// Fetches the profile pictures of people the window shows, as known to `account`
+    /// (its contacts, its organisation's directory, or its own profile), where a
+    /// picture's address is not known yet. Each that is found goes to the window.
+    Pictures {
+        account: AccountId,
+        people: Vec<String>,
     },
     /// Deletes an event, or part of a series, at Google and then from the cache. With
     /// `notify`, Google tells the guests.
@@ -229,6 +245,80 @@ struct Worker {
     /// a suggestion is asked for with every few letters typed, and a new connection
     /// would fetch a new access token each time.
     suggesting: Rc<RefCell<Option<Suggesting>>>,
+    /// Pictures are downloaded through a connection of their own, which follows
+    /// redirects only to Google's picture servers. None if it could not be made: then
+    /// no pictures are fetched.
+    picture_http: Option<HttpClient>,
+    pictures: Rc<RefCell<PictureLookups>>,
+}
+
+/// What the worker knows of profile pictures while the app runs.
+#[derive(Default)]
+struct PictureLookups {
+    /// Who was looked up already through which account (addresses in small letters),
+    /// found or not. What one account knows of a person, another may not; and an
+    /// account given a new permission is asked again.
+    asked: HashSet<(AccountId, String)>,
+    /// The addresses whose picture the window has: not fetched again through any
+    /// account.
+    delivered: HashSet<String>,
+    /// Lookups started and not finished yet.
+    running: usize,
+}
+
+impl PictureLookups {
+    /// Of `people`, those to look up now through `account`, marked as asked: not
+    /// delivered, not asked through this account before, and only as many as there is
+    /// room for beside the lookups already running.
+    fn take(
+        &mut self,
+        account: AccountId,
+        people: Vec<(String, Option<String>)>,
+    ) -> Vec<(String, Option<String>)> {
+        let mut room = MAX_PICTURE_LOOKUPS.saturating_sub(self.running);
+        let mut taken = Vec::new();
+        for (email, known) in people {
+            if room == 0 {
+                break;
+            }
+            let key = email.to_lowercase();
+            if self.delivered.contains(&key) || !self.asked.insert((account, key)) {
+                continue;
+            }
+            room -= 1;
+            taken.push((email, known));
+        }
+        self.running += taken.len();
+        taken
+    }
+
+    /// Lets everyone be looked up again through `account`, whose permissions changed.
+    fn forget_account(&mut self, account: AccountId) {
+        self.asked.retain(|(of, _)| *of != account);
+    }
+}
+
+/// Counts a batch of picture lookups as running: each until it is done, and those not
+/// done when the batch ends (also when its task is cancelled) then.
+struct LookupsRunning<'a> {
+    lookups: &'a RefCell<PictureLookups>,
+    count: usize,
+}
+
+impl LookupsRunning<'_> {
+    /// One lookup of the batch is done: its place is free for another.
+    fn done_one(&mut self) {
+        if self.count > 0 {
+            self.count -= 1;
+            self.lookups.borrow_mut().running -= 1;
+        }
+    }
+}
+
+impl Drop for LookupsRunning<'_> {
+    fn drop(&mut self) {
+        self.lookups.borrow_mut().running -= self.count;
+    }
 }
 
 /// Counts one activity for as long as it lives, also when its task is cancelled.
@@ -262,14 +352,17 @@ async fn run(ui: Weak<AppWindow>, mut commands: UnboundedReceiver<Command>) {
         .timeout(REQUEST_TIMEOUT)
         .build()
         .unwrap_or_default();
+    let picture_http = gcal_google::picture_http_client(CONNECT_TIMEOUT, REQUEST_TIMEOUT).ok();
     let worker = Worker {
         ui,
         http,
+        picture_http,
         activity: Rc::default(),
         sign_in_attempt: Rc::new(watch::Sender::new(0)),
         notify: Rc::default(),
         cache: Rc::default(),
         suggesting: Rc::default(),
+        pictures: Rc::default(),
     };
     while let Some(command) = commands.recv().await {
         // Each command runs as its own task: a sign-in waiting on the browser must not
@@ -278,7 +371,10 @@ async fn run(ui: Weak<AppWindow>, mut commands: UnboundedReceiver<Command>) {
         tokio::task::spawn_local(async move {
             // A sync tells the window itself, and only when it changed something: every
             // reload closes an open details card and forgets the series' occurrences.
-            let reload = !matches!(command, Command::SyncAll | Command::SuggestGuests { .. });
+            let reload = !matches!(
+                command,
+                Command::SyncAll | Command::SuggestGuests { .. } | Command::Pictures { .. }
+            );
             // A change the user asked for and did not get is said in a dialog, not in
             // the status line, where it is easily missed.
             let failure = match command {
@@ -300,7 +396,8 @@ async fn run(ui: Weak<AppWindow>, mut commands: UnboundedReceiver<Command>) {
                 | Command::SyncAll
                 | Command::RemoveAccount(_)
                 | Command::Grant { .. }
-                | Command::SuggestGuests { .. } => None,
+                | Command::SuggestGuests { .. }
+                | Command::Pictures { .. } => None,
                 _ => Some(worker.cache.lock().await),
             };
             let result = match command {
@@ -322,6 +419,11 @@ async fn run(ui: Weak<AppWindow>, mut commands: UnboundedReceiver<Command>) {
                     serial,
                 } => {
                     worker.suggest_guests(account, &query, serial).await;
+                    Ok(())
+                }
+                Command::Pictures { account, people } => {
+                    let wanted = people.into_iter().map(|email| (email, None)).collect();
+                    worker.fetch_pictures(account, wanted).await;
                     Ok(())
                 }
                 Command::DeleteEvent {
@@ -497,29 +599,27 @@ impl Worker {
     /// as an error: the event can be saved without suggestions.
     async fn suggest_guests(&self, account: AccountId, query: &str, serial: i32) {
         let found = async {
-            let known = self.suggesting.borrow().clone();
-            let (client, sources) = match known {
-                Some((of, client, sources)) if of == account => (client, sources),
-                _ => {
-                    let store = open_store()?;
-                    let client = Rc::new(self.account_client(&store, account).await?);
-                    let allowed = store
-                        .accounts()?
-                        .into_iter()
-                        .find(|a| a.id == account)
-                        .and_then(|a| a.scopes);
-                    let sources = people_sources(allowed.as_deref());
-                    self.suggesting
-                        .replace(Some((account, client.clone(), sources.clone())));
-                    (client, sources)
-                }
-            };
+            let (client, sources) = self.people_client(account).await?;
             if sources.is_empty() {
                 return Ok(None);
             }
             Ok::<_, anyhow::Error>(Some(client.search_people(query, &sources).await?))
         }
         .await;
+        // The suggestions' pictures follow them; their addresses came with the search.
+        if let Ok(Some(people)) = &found {
+            let wanted: Vec<(String, Option<String>)> = people
+                .iter()
+                .take(SHOWN_SUGGESTIONS)
+                .filter_map(|person| Some((person.email.clone(), Some(person.photo.clone()?))))
+                .collect();
+            if !wanted.is_empty() {
+                let worker = self.clone();
+                tokio::task::spawn_local(async move {
+                    worker.fetch_pictures(account, wanted).await;
+                });
+            }
+        }
         let (people, problem) = match found {
             Ok(Some(people)) => (people, String::new()),
             Ok(None) => (Vec::new(), NO_PEOPLE_PERMISSION.to_owned()),
@@ -531,7 +631,7 @@ impl Worker {
             }
             let rows: Vec<crate::gui::Suggestion> = people
                 .into_iter()
-                .take(8)
+                .take(SHOWN_SUGGESTIONS)
                 .map(|person| crate::gui::Suggestion {
                     // A name is one line of text, whatever was put into it.
                     name: person
@@ -546,6 +646,121 @@ impl Worker {
             ui.set_guest_suggestions(slint::ModelRc::from(Rc::new(slint::VecModel::from(rows))));
             ui.set_guest_suggest_problem(problem.into());
         });
+    }
+
+    /// The connection to Google of `account` for looking up people, and where it lets
+    /// the app look. Kept for the next lookup: suggestions are asked for with every few
+    /// letters typed, and a new connection would fetch a new access token each time.
+    async fn people_client(
+        &self,
+        account: AccountId,
+    ) -> Result<(Rc<GoogleClient>, Vec<Permission>)> {
+        let known = self.suggesting.borrow().clone();
+        if let Some((of, client, sources)) = known
+            && of == account
+        {
+            return Ok((client, sources));
+        }
+        let store = open_store()?;
+        let client = Rc::new(self.account_client(&store, account).await?);
+        let allowed = store
+            .accounts()?
+            .into_iter()
+            .find(|a| a.id == account)
+            .and_then(|a| a.scopes);
+        let sources = people_sources(allowed.as_deref());
+        self.suggesting
+            .replace(Some((account, client.clone(), sources.clone())));
+        Ok((client, sources))
+    }
+
+    /// Fetches the pictures of `people` (an address each, with the picture's address
+    /// where it is known already) and hands each one found to the window. Each address
+    /// is tried once through each account while the app runs, unless Google could not
+    /// answer then. People without a picture are left to the window, which shows their
+    /// letter.
+    async fn fetch_pictures(&self, account: AccountId, people: Vec<(String, Option<String>)>) {
+        // Without a connection that keeps to Google's picture servers there are none.
+        let Some(picture_http) = &self.picture_http else {
+            return;
+        };
+        let wanted = self.pictures.borrow_mut().take(account, people);
+        if wanted.is_empty() {
+            return;
+        }
+        let mut running = LookupsRunning {
+            lookups: &self.pictures,
+            count: wanted.len(),
+        };
+        let Ok(Some(signed_in)) = signed_in_account(account) else {
+            self.forget_pictures(account, &wanted);
+            return;
+        };
+        // The account's own picture only with the permission for it: an account that
+        // left it unticked is not asked about its profile. Not known yet (no sync since
+        // the sign-in): asked, as Google says itself whether it may.
+        let profile_allowed = signed_in
+            .scopes
+            .as_deref()
+            .is_none_or(|scopes| Permission::Profile.is_in(scopes));
+        let Ok((client, sources)) = self.people_client(account).await else {
+            self.forget_pictures(account, &wanted);
+            return;
+        };
+        for (email, known) in wanted {
+            // Removed while the lookups ran: its sign-in is not used any more.
+            if !matches!(signed_in_account(account), Ok(Some(_))) {
+                return;
+            }
+            let address = match known {
+                Some(address) => Ok(Some(address)),
+                None if email.eq_ignore_ascii_case(&signed_in.email) => {
+                    if profile_allowed {
+                        client.own_photo().await
+                    } else {
+                        Ok(None)
+                    }
+                }
+                None => client.find_photo(&email, &sources).await,
+            };
+            let bytes = match address {
+                Ok(Some(address)) => {
+                    gcal_google::download_picture(picture_http, &address, PICTURE_SIZE).await
+                }
+                Ok(None) => {
+                    running.done_one();
+                    continue;
+                }
+                Err(error) => Err(error),
+            };
+            running.done_one();
+            let picture = match bytes {
+                Ok(bytes) => round_picture(&bytes),
+                // Not reachable or busy now: tried again the next time it is shown.
+                Err(error) if error.is_transient() => {
+                    self.forget_pictures(account, &[(email, None)]);
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            if let Some(picture) = picture {
+                self.pictures
+                    .borrow_mut()
+                    .delivered
+                    .insert(email.to_lowercase());
+                let _ = self.ui.upgrade_in_event_loop(move |ui| {
+                    ui.invoke_picture_arrived(email.into(), slint::Image::from_rgba8(picture));
+                });
+            }
+        }
+    }
+
+    /// Lets the pictures of `people` be asked for again through `account`.
+    fn forget_pictures(&self, account: AccountId, people: &[(String, Option<String>)]) {
+        let mut lookups = self.pictures.borrow_mut();
+        for (email, _) in people {
+            lookups.asked.remove(&(account, email.to_lowercase()));
+        }
     }
 
     async fn add_account(&self) -> Result<()> {
@@ -586,8 +801,10 @@ impl Worker {
         if let Some(scopes) = &tokens.scopes {
             store.set_account_scopes(account, scopes)?;
         }
-        // An account signed in again may allow something else than before.
+        // An account signed in again may allow something else than before: contacts,
+        // the directory, its own picture.
         self.suggesting.replace(None);
+        self.pictures.borrow_mut().forget_account(account);
         self.data_changed();
         let result = self.sync_account(&client, &mut store, account).await;
         if let Some(problem) = sync_problem(&email, &result) {
@@ -646,6 +863,9 @@ impl Worker {
             .context("the account is no longer signed in")?;
         vault.save(email, &refresh_token).await?;
         self.suggesting.replace(None);
+        // Contacts, the directory or its own picture may be allowed now: whoever had no
+        // picture through this account is looked up again.
+        self.pictures.borrow_mut().forget_account(account.id);
         if let Some(scopes) = &tokens.scopes {
             store.set_account_scopes(account.id, scopes)?;
             if !permission.is_in(scopes) {
@@ -1132,6 +1352,14 @@ const NO_PEOPLE_PERMISSION: &str = "No suggestions: this account does not let th
 
 /// Where people may be looked up for an account that allows `scopes`. For an account
 /// of which that is not known yet, everywhere: Google refuses what is not allowed.
+/// The account `account` as the cache knows it, if it is still signed in.
+fn signed_in_account(account: AccountId) -> Result<Option<gcal_store::Account>> {
+    Ok(open_store()?
+        .accounts()?
+        .into_iter()
+        .find(|known| known.id == account))
+}
+
 fn people_sources(scopes: Option<&[String]>) -> Vec<Permission> {
     PEOPLE
         .into_iter()
@@ -1271,6 +1499,67 @@ fn restorable(mut resource: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn people(emails: &[&str]) -> Vec<(String, Option<String>)> {
+        emails
+            .iter()
+            .map(|email| (email.to_string(), None))
+            .collect()
+    }
+
+    fn emails(taken: &[(String, Option<String>)]) -> Vec<&str> {
+        taken.iter().map(|(email, _)| email.as_str()).collect()
+    }
+
+    #[test]
+    fn a_picture_is_looked_up_once_per_account_and_again_after_a_new_permission() {
+        let mut lookups = PictureLookups::default();
+        let taken = lookups.take(1, people(&["ann@x.org", "bob@x.org"]));
+        assert_eq!(emails(&taken), ["ann@x.org", "bob@x.org"]);
+        // The same people again through the same account: nothing to do, also when
+        // written in other letters.
+        assert!(lookups.take(1, people(&["Ann@X.org"])).is_empty());
+        // Another account may know them.
+        assert_eq!(
+            emails(&lookups.take(2, people(&["ann@x.org"]))),
+            ["ann@x.org"]
+        );
+        // Whose picture the window has is not fetched again through any account.
+        lookups.delivered.insert("bob@x.org".into());
+        assert!(lookups.take(3, people(&["bob@x.org"])).is_empty());
+        // An account given a new permission asks again; the others do not.
+        lookups.forget_account(1);
+        assert_eq!(
+            emails(&lookups.take(1, people(&["ann@x.org"]))),
+            ["ann@x.org"]
+        );
+        assert!(lookups.take(2, people(&["ann@x.org"])).is_empty());
+    }
+
+    #[test]
+    fn picture_lookups_running_at_once_are_bounded_over_all_requests() {
+        let lookups = RefCell::new(PictureLookups::default());
+        let many: Vec<String> = (0..100).map(|n| format!("p{n}@x.org")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let first = lookups.borrow_mut().take(1, people(&many));
+        assert_eq!(first.len(), MAX_PICTURE_LOOKUPS);
+        {
+            // The event opened again while the first lookups run: nothing more starts.
+            let mut running = LookupsRunning {
+                lookups: &lookups,
+                count: first.len(),
+            };
+            assert!(lookups.borrow_mut().take(1, people(&many)).is_empty());
+            // One of them done: its place is free at once, not when the batch ends.
+            running.done_one();
+            assert_eq!(lookups.borrow_mut().take(2, people(&many)).len(), 1);
+            lookups.borrow_mut().running -= 1;
+        }
+        // Once they are done, the ones left out are looked up.
+        let second = lookups.borrow_mut().take(1, people(&many));
+        assert_eq!(second.len(), MAX_PICTURE_LOOKUPS);
+        assert_eq!(second[0].0, format!("p{}@x.org", MAX_PICTURE_LOOKUPS));
+    }
 
     #[test]
     fn an_occurrence_is_changed_only_if_it_still_has_what_the_window_saw() {

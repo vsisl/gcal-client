@@ -1,7 +1,5 @@
 //! Authenticated access to the Calendar API for one signed-in account.
 
-use std::sync::atomic::Ordering;
-
 use chrono::{DateTime, Utc};
 use reqwest::Method;
 use reqwest::header::IF_MATCH;
@@ -35,6 +33,22 @@ pub enum ApiError {
     Http(#[from] reqwest::Error),
 }
 
+impl ApiError {
+    /// Whether trying again later may succeed: Google could not be reached, was busy
+    /// (HTTP 429) or failed (HTTP 5xx). A refusal, such as a permission taken back, is
+    /// not.
+    pub fn is_transient(&self) -> bool {
+        let busy = |status: &u16| *status == 429 || (500..600).contains(status);
+        match self {
+            ApiError::Http(_) | ApiError::Auth(AuthError::Http(_)) => true,
+            // Also when it is the sign-in's renewal that Google could not answer.
+            ApiError::Status { status, .. }
+            | ApiError::Auth(AuthError::Rejected { status, .. }) => busy(status),
+            _ => false,
+        }
+    }
+}
+
 /// Someone who can be invited: a contact of the account, someone it has written to, or
 /// a colleague from its organisation's directory.
 #[derive(Debug, Clone, PartialEq)]
@@ -42,6 +56,131 @@ pub struct Person {
     /// The person's name, or empty if Google has none.
     pub name: String,
     pub email: String,
+    /// Where their own profile picture is, if they have one. Google's drawn letter for
+    /// people without one is left out: the app draws its own.
+    pub photo: Option<String>,
+}
+
+/// The address of a person's own picture in a People API answer, if they have one.
+fn photo_in(person: &Value) -> Option<String> {
+    let photos = person["photos"].as_array()?;
+    let own = |photo: &&Value| photo["default"].as_bool() != Some(true);
+    // The primary one first, as Google shows it.
+    let primary = photos
+        .iter()
+        .filter(own)
+        .find(|photo| photo["metadata"]["primary"].as_bool() == Some(true));
+    let photo = primary.or_else(|| photos.iter().find(own))?;
+    photo["url"].as_str().map(str::to_owned)
+}
+
+/// The largest picture the app downloads. A profile picture of the size asked for is a
+/// few kilobytes; the address comes from other people's profiles, so it is not trusted.
+const MAX_PICTURE_BYTES: usize = 1 << 20;
+
+/// Whether a picture's address is one of Google's picture servers (`lh3`, `lh4`, ...
+/// `.googleusercontent.com`, where the People API's pictures are), over HTTPS on its
+/// usual port. The app talks to Google only, and the address comes from data other
+/// people control; other services under `googleusercontent.com` (scripts, sites) are
+/// not picture servers and are not asked.
+pub fn picture_address_allowed(address: &str) -> bool {
+    let Ok(url) = Url::parse(address) else {
+        return false;
+    };
+    let picture_server = url.host_str().is_some_and(|host| {
+        host.strip_suffix(".googleusercontent.com")
+            .and_then(|name| name.strip_prefix("lh"))
+            .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+    });
+    url.scheme() == "https" && url.port().is_none() && picture_server
+}
+
+/// The most redirects a picture's download follows, each to one of Google's picture
+/// servers too.
+const MAX_PICTURE_REDIRECTS: usize = 3;
+
+/// The connection pictures are downloaded with. It follows a redirect only to another of
+/// Google's picture servers (see `picture_address_allowed`): the first address is
+/// checked before asking, and an answer must not lead the app anywhere else, to a
+/// computer on the user's network for example, or away from HTTPS.
+///
+/// An error if the connection cannot be made: then no pictures are fetched, rather than
+/// through a connection that follows redirects anywhere.
+pub fn picture_http_client(
+    connect_timeout: std::time::Duration,
+    timeout: std::time::Duration,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let redirects = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() <= MAX_PICTURE_REDIRECTS
+            && picture_address_allowed(attempt.url().as_str())
+        {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    });
+    reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .timeout(timeout)
+        .redirect(redirects)
+        .build()
+}
+
+/// Downloads a profile picture, asking for it at `size` pixels. Pictures are public at
+/// their address, so no sign-in goes with the request. Anything but one of Google's
+/// picture servers is refused (see `picture_address_allowed`), and so is an answer
+/// larger than a picture can be. `http` should be a `picture_http_client`, which keeps
+/// redirects to Google's picture servers as well.
+pub async fn download_picture(
+    http: &reqwest::Client,
+    address: &str,
+    size: u32,
+) -> Result<Vec<u8>, ApiError> {
+    if !picture_address_allowed(address) {
+        return Err(ApiError::Status {
+            status: 0,
+            body: "not an address of Google's picture servers".into(),
+        });
+    }
+    fetch_picture(http, address, size).await
+}
+
+async fn fetch_picture(
+    http: &reqwest::Client,
+    address: &str,
+    size: u32,
+) -> Result<Vec<u8>, ApiError> {
+    let mut url = Url::parse(address).map_err(|_| ApiError::Status {
+        status: 0,
+        body: "not a valid address".into(),
+    })?;
+    // Google's documented way to ask for a size.
+    url.query_pairs_mut().append_pair("sz", &size.to_string());
+    // Only the formats the app decodes; Google's servers can also send others.
+    let accept = "image/jpeg,image/png";
+    let mut response = http
+        .get(url)
+        .header(reqwest::header::ACCEPT, accept)
+        .send()
+        .await?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(ApiError::Status {
+            status: status.as_u16(),
+            body: String::new(),
+        });
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if bytes.len() + chunk.len() > MAX_PICTURE_BYTES {
+            return Err(ApiError::Status {
+                status: status.as_u16(),
+                body: "the picture is too large".into(),
+            });
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 /// The people in one answer of the People API's searches.
@@ -61,6 +200,7 @@ fn people_in(answer: &Value) -> Vec<Person> {
                 people.push(Person {
                     name: name.to_owned(),
                     email: email.to_owned(),
+                    photo: photo_in(person),
                 });
             }
         }
@@ -98,8 +238,10 @@ pub struct GoogleClient {
     endpoints: Endpoints,
     refresh_token: String,
     access: Mutex<Option<Access>>,
-    /// Whether Google has been told to get its search of contacts ready.
-    people_ready: std::sync::atomic::AtomicBool,
+    /// The People API's collections Google has been told to get its search of ready.
+    /// Each is told once: a picture lookup asks one collection, and must not keep the
+    /// others from being told before the first suggestions.
+    people_ready: std::sync::Mutex<Vec<Permission>>,
 }
 
 impl GoogleClient {
@@ -357,21 +499,27 @@ impl GoogleClient {
         query: &str,
         sources: &[Permission],
     ) -> Result<Vec<Person>, ApiError> {
-        let common = [
+        let contacts = [
+            ("query", query),
+            ("readMask", "names,emailAddresses,photos"),
+            ("pageSize", "10"),
+        ];
+        // The search of other contacts takes no pictures: asking for them is refused.
+        let other = [
             ("query", query),
             ("readMask", "names,emailAddresses"),
             ("pageSize", "10"),
         ];
         let directory = [
             ("query", query),
-            ("readMask", "names,emailAddresses"),
+            ("readMask", "names,emailAddresses,photos"),
             ("pageSize", "10"),
             ("sources", "DIRECTORY_SOURCE_TYPE_DOMAIN_PROFILE"),
         ];
         type Parameters<'a> = &'a [(&'a str, &'a str)];
         let searches: [(Permission, &str, Parameters); 3] = [
-            (Permission::Contacts, "people:searchContacts", &common),
-            (Permission::OtherContacts, "otherContacts:search", &common),
+            (Permission::Contacts, "people:searchContacts", &contacts),
+            (Permission::OtherContacts, "otherContacts:search", &other),
             (
                 Permission::Directory,
                 "people:searchDirectoryPeople",
@@ -380,9 +528,22 @@ impl GoogleClient {
         ];
         // Google searches contacts in a copy it prepares on request: without this
         // first, empty search it may answer from an old copy, without contacts added
-        // since. Once for each connection; if it fails, the search says why.
-        if !query.is_empty() && !self.people_ready.swap(true, Ordering::Relaxed) {
-            let _ = Box::pin(self.search_people("", sources)).await;
+        // since. Once for each collection and connection; if it fails, the search says
+        // why.
+        if !query.is_empty() {
+            let unready: Vec<Permission> = {
+                let mut ready = self.people_ready.lock().unwrap_or_else(|e| e.into_inner());
+                let unready: Vec<Permission> = sources
+                    .iter()
+                    .copied()
+                    .filter(|source| !ready.contains(source))
+                    .collect();
+                ready.extend(&unready);
+                unready
+            };
+            if !unready.is_empty() {
+                let _ = Box::pin(self.search_people("", &unready)).await;
+            }
         }
         let mut people: Vec<Person> = Vec::new();
         let (mut failure, mut answered) = (None, false);
@@ -401,10 +562,17 @@ impl GoogleClient {
                     answered = true;
                     for person in people_in(&response.json::<Value>().await?) {
                         let known = people
-                            .iter()
-                            .any(|other| other.email.eq_ignore_ascii_case(&person.email));
-                        if !known {
-                            people.push(person);
+                            .iter_mut()
+                            .find(|other| other.email.eq_ignore_ascii_case(&person.email));
+                        match known {
+                            // Found earlier where Google gives no picture (other
+                            // contacts): the first keeps its place, with this picture.
+                            Some(known) => {
+                                if known.photo.is_none() {
+                                    known.photo = person.photo;
+                                }
+                            }
+                            None => people.push(person),
                         }
                     }
                 }
@@ -415,6 +583,54 @@ impl GoogleClient {
             Some(error) if !answered => Err(error),
             _ => Ok(people),
         }
+    }
+
+    /// The address of the picture of the person with the e-mail address `email`, if
+    /// the account knows them with one: from its contacts or its organisation's
+    /// directory, as far as `sources` allows. Other contacts have no pictures in the
+    /// People API. A source that refuses is passed over; one that could not be reached
+    /// or was busy is an error, so that the caller can try again later rather than
+    /// take the person for one without a picture.
+    pub async fn find_photo(
+        &self,
+        email: &str,
+        sources: &[Permission],
+    ) -> Result<Option<String>, ApiError> {
+        for source in [Permission::Contacts, Permission::Directory] {
+            if !sources.contains(&source) {
+                continue;
+            }
+            let people = match self.search_people(email, &[source]).await {
+                Ok(people) => people,
+                Err(error) if error.is_transient() => return Err(error),
+                Err(_) => continue,
+            };
+            let photo = people
+                .into_iter()
+                .find(|person| person.email.eq_ignore_ascii_case(email) && person.photo.is_some())
+                .and_then(|person| person.photo);
+            if photo.is_some() {
+                return Ok(photo);
+            }
+        }
+        Ok(None)
+    }
+
+    /// The address of the signed-in account's own picture, if it has one. Needs the
+    /// `Profile` permission.
+    pub async fn own_photo(&self) -> Result<Option<String>, ApiError> {
+        let api = &self.endpoints.people_api;
+        let response = self
+            .send_to(
+                api,
+                Method::GET,
+                &["people", "me"],
+                &[("personFields", "photos")],
+                None,
+                None,
+            )
+            .await?;
+        Ok(photo_in(&response.json::<Value>().await?))
     }
 
     async fn get<T: serde::de::DeserializeOwned>(
@@ -630,7 +846,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/people-api/people:searchContacts"))
             .and(query_param("query", "an"))
-            .and(query_param("readMask", "names,emailAddresses"))
+            .and(query_param("readMask", "names,emailAddresses,photos"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "results": [{"person": person("Ann Lee", &["ann@x.org", "ann@home.example"])}]
             })))
@@ -639,6 +855,8 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/people-api/otherContacts:search"))
             .and(query_param("query", "an"))
+            // Google refuses this search when pictures are asked for.
+            .and(query_param("readMask", "names,emailAddresses"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "results": [
                     {"person": person("A. Lee", &["ANN@x.org"])},
@@ -675,6 +893,211 @@ mod tests {
                 ("Ann Lee", "ann@home.example"),
                 ("", "andy@y.org")
             ]
+        );
+    }
+
+    #[test]
+    fn a_picture_is_the_persons_own_and_the_primary_one_first() {
+        let person = json!({"photos": [
+            {"url": "https://lh3.googleusercontent.com/drawn-letter", "default": true,
+             "metadata": {"primary": true}},
+            {"url": "https://lh3.googleusercontent.com/other"},
+            {"url": "https://lh3.googleusercontent.com/primary", "metadata": {"primary": true}}
+        ]});
+        assert_eq!(
+            photo_in(&person).as_deref(),
+            Some("https://lh3.googleusercontent.com/primary")
+        );
+        // Google's drawn letter only: no picture of their own.
+        let lettered =
+            json!({"photos": [{"url": "https://lh3.googleusercontent.com/a", "default": true}]});
+        assert_eq!(photo_in(&lettered), None);
+        assert_eq!(photo_in(&json!({})), None);
+    }
+
+    #[test]
+    fn pictures_come_only_from_googles_picture_servers() {
+        assert!(picture_address_allowed(
+            "https://lh3.googleusercontent.com/a/ACg8oc=s100"
+        ));
+        assert!(picture_address_allowed(
+            "https://lh6.googleusercontent.com/x"
+        ));
+        for refused in [
+            "http://lh3.googleusercontent.com/a",
+            "https://googleusercontent.com.example.org/a",
+            "https://example.org/lh3.googleusercontent.com/a",
+            "https://evilgoogleusercontent.com/a",
+            // Other services under the same name are not picture servers.
+            "https://script.googleusercontent.com/a",
+            "https://lh.googleusercontent.com/a",
+            "https://lh3x.googleusercontent.com/a",
+            // Nor another port.
+            "https://lh3.googleusercontent.com:8443/a",
+            "file:///etc/passwd",
+            "not an address",
+        ] {
+            assert!(!picture_address_allowed(refused), "{refused}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_picture_is_downloaded_at_the_size_asked_and_not_beyond_a_limit() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/small"))
+            .and(query_param("sz", "96"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![7u8; 100]))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/huge"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(vec![0u8; MAX_PICTURE_BYTES + 1]),
+            )
+            .mount(&server)
+            .await;
+        let http = reqwest::Client::new();
+        let small = fetch_picture(&http, &format!("{}/small", server.uri()), 96).await;
+        assert_eq!(small.unwrap(), vec![7u8; 100]);
+        let huge = fetch_picture(&http, &format!("{}/huge", server.uri()), 96).await;
+        assert!(huge.is_err());
+        // The public function refuses anything but Google's servers before asking.
+        let refused = download_picture(&http, &format!("{}/small", server.uri()), 96).await;
+        assert!(refused.is_err());
+        let asked = server.received_requests().await.unwrap();
+        assert_eq!(asked.len(), 2);
+        // Pictures are public: the account's sign-in does not go with the request.
+        assert!(
+            asked
+                .iter()
+                .all(|r| !r.headers.contains_key("authorization"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_guests_picture_is_found_by_their_exact_address() {
+        let server = MockServer::start().await;
+        let found = |email: &str, photo: &str| {
+            json!({"results": [{"person": {
+                "names": [{"displayName": "Someone"}],
+                "emailAddresses": [{"value": email}],
+                "photos": [{"url": photo}]
+            }}]})
+        };
+        // The contacts know only someone whose address starts the same way.
+        Mock::given(method("GET"))
+            .and(path("/people-api/people:searchContacts"))
+            .and(query_param("query", "ann@x.org"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(found(
+                "ann@x.org.example",
+                "https://lh3.googleusercontent.com/wrong",
+            )))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/people-api/people:searchDirectoryPeople"))
+            .and(query_param("query", "ann@x.org"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"people": [{
+                "emailAddresses": [{"value": "Ann@X.org"}],
+                "photos": [{"url": "https://lh3.googleusercontent.com/ann"}]
+            }]})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+
+        let client = client(&server).await;
+        let all = [
+            Permission::Contacts,
+            Permission::OtherContacts,
+            Permission::Directory,
+        ];
+        let photo = client.find_photo("ann@x.org", &all).await.unwrap();
+        assert_eq!(
+            photo.as_deref(),
+            Some("https://lh3.googleusercontent.com/ann")
+        );
+        // Without the directory there is none.
+        let photo = client
+            .find_photo("ann@x.org", &[Permission::Contacts])
+            .await
+            .unwrap();
+        assert_eq!(photo, None);
+    }
+
+    #[tokio::test]
+    async fn a_picture_is_not_fetched_from_where_a_redirect_points_outside_google() {
+        let server = MockServer::start().await;
+        // A picture server's answer sends the app on to another computer.
+        Mock::given(method("GET"))
+            .and(path("/first"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/elsewhere", server.uri())),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/elsewhere"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![7u8; 10]))
+            .mount(&server)
+            .await;
+        let secs = std::time::Duration::from_secs;
+        let http = picture_http_client(secs(5), secs(5)).unwrap();
+        let answer = fetch_picture(&http, &format!("{}/first", server.uri()), 96).await;
+        assert!(answer.is_err());
+        let asked = server.received_requests().await.unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].url.path(), "/first");
+    }
+
+    #[tokio::test]
+    async fn a_picture_lookup_google_could_not_answer_is_an_error_a_refused_one_is_not() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/people-api/people:searchContacts"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/people-api/people:searchDirectoryPeople"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let client = client(&server).await;
+        // Busy: to be tried again later.
+        let busy = client
+            .find_photo("ann@x.org", &[Permission::Contacts])
+            .await;
+        assert!(busy.is_err_and(|error| error.is_transient()));
+        // Refused: there is no picture to be had.
+        let refused = client
+            .find_photo("ann@x.org", &[Permission::Directory])
+            .await
+            .unwrap();
+        assert_eq!(refused, None);
+    }
+
+    #[tokio::test]
+    async fn the_accounts_own_picture_is_read_from_its_profile() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/people-api/people/me"))
+            .and(query_param("personFields", "photos"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "resourceName": "people/1",
+                "photos": [{"url": "https://lh3.googleusercontent.com/me",
+                            "metadata": {"primary": true}}]
+            })))
+            .mount(&server)
+            .await;
+        let photo = client(&server).await.own_photo().await.unwrap();
+        assert_eq!(
+            photo.as_deref(),
+            Some("https://lh3.googleusercontent.com/me")
         );
     }
 
@@ -773,6 +1196,94 @@ mod tests {
                 "people:searchDirectoryPeople ann",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_picture_lookup_first_does_not_keep_the_other_collections_from_getting_ready() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+        let client = client(&server).await;
+        // An event is opened (a guest's picture is looked up in the contacts) before
+        // the user types a guest's name.
+        client
+            .find_photo("bob@x.org", &[Permission::Contacts])
+            .await
+            .unwrap();
+        let all = [Permission::Contacts, Permission::OtherContacts];
+        client.search_people("an", &all).await.unwrap();
+
+        let asked = server.received_requests().await.unwrap();
+        let searches: Vec<String> = asked
+            .iter()
+            .filter(|r| r.url.path().contains("people-api"))
+            .map(|r| {
+                let query = r.url.query_pairs().find(|(k, _)| k == "query").unwrap().1;
+                format!("{} {query}", r.url.path().rsplit('/').next().unwrap())
+            })
+            .collect();
+        assert_eq!(
+            searches,
+            [
+                "people:searchContacts ",
+                "people:searchContacts bob@x.org",
+                // The other contacts get ready before their first search.
+                "otherContacts:search ",
+                "people:searchContacts an",
+                "otherContacts:search an",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_person_found_twice_keeps_the_picture_of_either() {
+        let server = MockServer::start().await;
+        // Other contacts come first and have no pictures; the directory has one.
+        Mock::given(method("GET"))
+            .and(path("/people-api/otherContacts:search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": [
+                {"person": {"names": [{"displayName": "Ann"}],
+                            "emailAddresses": [{"value": "ann@x.org"}]}}
+            ]})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/people-api/people:searchDirectoryPeople"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"people": [{
+                "names": [{"displayName": "Ann Lee"}],
+                "emailAddresses": [{"value": "Ann@X.org"}],
+                "photos": [{"url": "https://lh3.googleusercontent.com/ann"}]
+            }]})))
+            .mount(&server)
+            .await;
+        let client = client(&server).await;
+        let found = client
+            .search_people("an", &[Permission::OtherContacts, Permission::Directory])
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "Ann");
+        assert_eq!(
+            found[0].photo.as_deref(),
+            Some("https://lh3.googleusercontent.com/ann")
+        );
+    }
+
+    #[test]
+    fn a_renewal_of_the_sign_in_google_could_not_answer_is_transient() {
+        let busy = ApiError::Auth(AuthError::Rejected {
+            status: 503,
+            body: String::new(),
+        });
+        assert!(busy.is_transient());
+        let refused = ApiError::Auth(AuthError::Rejected {
+            status: 400,
+            body: String::new(),
+        });
+        assert!(!refused.is_transient());
+        assert!(!ApiError::Auth(AuthError::Expired).is_transient());
     }
 
     #[tokio::test]
