@@ -35,6 +35,19 @@ pub enum ApiError {
     Http(#[from] reqwest::Error),
 }
 
+impl ApiError {
+    /// Whether trying again later may succeed: Google could not be reached, was busy
+    /// (HTTP 429) or failed (HTTP 5xx). A refusal, such as a permission taken back, is
+    /// not.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            ApiError::Http(_) | ApiError::Auth(AuthError::Http(_)) => true,
+            ApiError::Status { status, .. } => *status == 429 || (500..600).contains(status),
+            _ => false,
+        }
+    }
+}
+
 /// Someone who can be invited: a contact of the account, someone it has written to, or
 /// a colleague from its organisation's directory.
 #[derive(Debug, Clone, PartialEq)]
@@ -76,10 +89,40 @@ pub fn picture_address_allowed(address: &str) -> bool {
             .is_some_and(|host| host.ends_with(".googleusercontent.com"))
 }
 
+/// The most redirects a picture's download follows, each to one of Google's picture
+/// servers too.
+const MAX_PICTURE_REDIRECTS: usize = 3;
+
+/// The connection pictures are downloaded with. It follows a redirect only to another of
+/// Google's picture servers (see `picture_address_allowed`): the first address is
+/// checked before asking, and an answer must not lead the app anywhere else, to a
+/// computer on the user's network for example, or away from HTTPS.
+pub fn picture_http_client(
+    connect_timeout: std::time::Duration,
+    timeout: std::time::Duration,
+) -> reqwest::Client {
+    let redirects = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() <= MAX_PICTURE_REDIRECTS
+            && picture_address_allowed(attempt.url().as_str())
+        {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    });
+    reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .timeout(timeout)
+        .redirect(redirects)
+        .build()
+        .unwrap_or_default()
+}
+
 /// Downloads a profile picture, asking for it at `size` pixels. Pictures are public at
 /// their address, so no sign-in goes with the request. Anything but one of Google's
 /// picture servers is refused (see `picture_address_allowed`), and so is an answer
-/// larger than a picture can be.
+/// larger than a picture can be. `http` should be a `picture_http_client`, which keeps
+/// redirects to Google's picture servers as well.
 pub async fn download_picture(
     http: &reqwest::Client,
     address: &str,
@@ -515,7 +558,9 @@ impl GoogleClient {
     /// The address of the picture of the person with the e-mail address `email`, if
     /// the account knows them with one: from its contacts or its organisation's
     /// directory, as far as `sources` allows. Other contacts have no pictures in the
-    /// People API. A source that cannot be asked is passed over.
+    /// People API. A source that refuses is passed over; one that could not be reached
+    /// or was busy is an error, so that the caller can try again later rather than
+    /// take the person for one without a picture.
     pub async fn find_photo(
         &self,
         email: &str,
@@ -525,8 +570,10 @@ impl GoogleClient {
             if !sources.contains(&source) {
                 continue;
             }
-            let Ok(people) = self.search_people(email, &[source]).await else {
-                continue;
+            let people = match self.search_people(email, &[source]).await {
+                Ok(people) => people,
+                Err(error) if error.is_transient() => return Err(error),
+                Err(_) => continue,
             };
             let photo = people
                 .into_iter()
@@ -943,6 +990,59 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(photo, None);
+    }
+
+    #[tokio::test]
+    async fn a_picture_is_not_fetched_from_where_a_redirect_points_outside_google() {
+        let server = MockServer::start().await;
+        // A picture server's answer sends the app on to another computer.
+        Mock::given(method("GET"))
+            .and(path("/first"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/elsewhere", server.uri())),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/elsewhere"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![7u8; 10]))
+            .mount(&server)
+            .await;
+        let secs = std::time::Duration::from_secs;
+        let http = picture_http_client(secs(5), secs(5));
+        let answer = fetch_picture(&http, &format!("{}/first", server.uri()), 96).await;
+        assert!(answer.is_err());
+        let asked = server.received_requests().await.unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].url.path(), "/first");
+    }
+
+    #[tokio::test]
+    async fn a_picture_lookup_google_could_not_answer_is_an_error_a_refused_one_is_not() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/people-api/people:searchContacts"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/people-api/people:searchDirectoryPeople"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let client = client(&server).await;
+        // Busy: to be tried again later.
+        let busy = client
+            .find_photo("ann@x.org", &[Permission::Contacts])
+            .await;
+        assert!(busy.is_err_and(|error| error.is_transient()));
+        // Refused: there is no picture to be had.
+        let refused = client
+            .find_photo("ann@x.org", &[Permission::Directory])
+            .await
+            .unwrap();
+        assert_eq!(refused, None);
     }
 
     #[tokio::test]
