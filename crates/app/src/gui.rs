@@ -1323,6 +1323,9 @@ struct View {
     /// Profile pictures fetched while the app runs, by address in small letters. Kept
     /// in memory only.
     pictures: RefCell<HashMap<String, slint::Image>>,
+    /// The account the editor's guests field was last typed in for: guests added to
+    /// the list are looked up through it.
+    guest_account: Cell<Option<AccountId>>,
     /// Its own notifications, likewise.
     editor_notices: Rc<VecModel<EditorNotice>>,
     /// Hides the message about the last change after a while.
@@ -2334,6 +2337,9 @@ impl View {
             let emails = rows.iter().map(|guest| guest.email.to_string()).collect();
             self.want_pictures(target.account, emails);
         }
+        // Not the account of the editor open before.
+        self.guest_account
+            .set(target.as_ref().map(|target| target.account));
         self.editor_guests.set_vec(rows);
         self.clear_suggestions(ui);
         ui.set_editor(window);
@@ -2524,13 +2530,6 @@ impl View {
     fn suggest_guests(&self, text: &str, calendar: usize) {
         let Some(ui) = self.ui.upgrade() else { return };
         self.clear_suggestions(&ui);
-        let word = text
-            .rsplit([',', ';', ' ', '\n', '\t'])
-            .next()
-            .unwrap_or("");
-        if word.chars().count() < 2 {
-            return;
-        }
         let account = match self.editing.borrow().as_ref().map(|e| e.target.clone()) {
             Some(Some(target)) => Some(target.account),
             Some(None) => self
@@ -2541,6 +2540,14 @@ impl View {
                 .map(|(account, _, _)| *account),
             None => None,
         };
+        self.guest_account.set(account);
+        let word = text
+            .rsplit([',', ';', ' ', '\n', '\t'])
+            .next()
+            .unwrap_or("");
+        if word.chars().count() < 2 {
+            return;
+        }
         if let Some(account) = account {
             let _ = self.commands.send(Command::SuggestGuests {
                 account,
@@ -2606,6 +2613,10 @@ impl View {
                 name: name.into(),
                 optional: false,
             });
+            // Typed or pasted rather than picked: its picture is not on its way yet.
+            if let Some(account) = self.guest_account.get() {
+                self.want_pictures(account, vec![address.to_owned()]);
+            }
         }
     }
 
@@ -3106,6 +3117,7 @@ pub fn run() -> Result<()> {
         editor_length: Cell::default(),
         editor_guests: Rc::new(VecModel::default()),
         pictures: RefCell::default(),
+        guest_account: Cell::default(),
         editor_notices: Rc::new(VecModel::default()),
         pending: RefCell::default(),
         generation: Cell::new(0),

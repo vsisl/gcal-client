@@ -246,8 +246,9 @@ struct Worker {
     /// would fetch a new access token each time.
     suggesting: Rc<RefCell<Option<Suggesting>>>,
     /// Pictures are downloaded through a connection of their own, which follows
-    /// redirects only to Google's picture servers.
-    picture_http: HttpClient,
+    /// redirects only to Google's picture servers. None if it could not be made: then
+    /// no pictures are fetched.
+    picture_http: Option<HttpClient>,
     pictures: Rc<RefCell<PictureLookups>>,
 }
 
@@ -297,10 +298,21 @@ impl PictureLookups {
     }
 }
 
-/// Counts a batch of picture lookups as running for as long as it lives.
+/// Counts a batch of picture lookups as running: each until it is done, and those not
+/// done when the batch ends (also when its task is cancelled) then.
 struct LookupsRunning<'a> {
     lookups: &'a RefCell<PictureLookups>,
     count: usize,
+}
+
+impl LookupsRunning<'_> {
+    /// One lookup of the batch is done: its place is free for another.
+    fn done_one(&mut self) {
+        if self.count > 0 {
+            self.count -= 1;
+            self.lookups.borrow_mut().running -= 1;
+        }
+    }
 }
 
 impl Drop for LookupsRunning<'_> {
@@ -340,7 +352,7 @@ async fn run(ui: Weak<AppWindow>, mut commands: UnboundedReceiver<Command>) {
         .timeout(REQUEST_TIMEOUT)
         .build()
         .unwrap_or_default();
-    let picture_http = gcal_google::picture_http_client(CONNECT_TIMEOUT, REQUEST_TIMEOUT);
+    let picture_http = gcal_google::picture_http_client(CONNECT_TIMEOUT, REQUEST_TIMEOUT).ok();
     let worker = Worker {
         ui,
         http,
@@ -668,42 +680,60 @@ impl Worker {
     /// answer then. People without a picture are left to the window, which shows their
     /// letter.
     async fn fetch_pictures(&self, account: AccountId, people: Vec<(String, Option<String>)>) {
+        // Without a connection that keeps to Google's picture servers there are none.
+        let Some(picture_http) = &self.picture_http else {
+            return;
+        };
         let wanted = self.pictures.borrow_mut().take(account, people);
         if wanted.is_empty() {
             return;
         }
-        let _running = LookupsRunning {
+        let mut running = LookupsRunning {
             lookups: &self.pictures,
             count: wanted.len(),
         };
-        let Ok(own) = open_store().and_then(|store| {
-            Ok(store
-                .accounts()?
-                .into_iter()
-                .find(|a| a.id == account)
-                .map(|a| a.email))
-        }) else {
+        let Ok(Some(signed_in)) = signed_in_account(account) else {
             self.forget_pictures(account, &wanted);
             return;
         };
-        let Some(own) = own else { return };
+        // The account's own picture only with the permission for it: an account that
+        // left it unticked is not asked about its profile. Not known yet (no sync since
+        // the sign-in): asked, as Google says itself whether it may.
+        let profile_allowed = signed_in
+            .scopes
+            .as_deref()
+            .is_none_or(|scopes| Permission::Profile.is_in(scopes));
         let Ok((client, sources)) = self.people_client(account).await else {
             self.forget_pictures(account, &wanted);
             return;
         };
         for (email, known) in wanted {
+            // Removed while the lookups ran: its sign-in is not used any more.
+            if !matches!(signed_in_account(account), Ok(Some(_))) {
+                return;
+            }
             let address = match known {
                 Some(address) => Ok(Some(address)),
-                None if email.eq_ignore_ascii_case(&own) => client.own_photo().await,
+                None if email.eq_ignore_ascii_case(&signed_in.email) => {
+                    if profile_allowed {
+                        client.own_photo().await
+                    } else {
+                        Ok(None)
+                    }
+                }
                 None => client.find_photo(&email, &sources).await,
             };
             let bytes = match address {
                 Ok(Some(address)) => {
-                    gcal_google::download_picture(&self.picture_http, &address, PICTURE_SIZE).await
+                    gcal_google::download_picture(picture_http, &address, PICTURE_SIZE).await
                 }
-                Ok(None) => continue,
+                Ok(None) => {
+                    running.done_one();
+                    continue;
+                }
                 Err(error) => Err(error),
             };
+            running.done_one();
             let picture = match bytes {
                 Ok(bytes) => round_picture(&bytes),
                 // Not reachable or busy now: tried again the next time it is shown.
@@ -1322,6 +1352,14 @@ const NO_PEOPLE_PERMISSION: &str = "No suggestions: this account does not let th
 
 /// Where people may be looked up for an account that allows `scopes`. For an account
 /// of which that is not known yet, everywhere: Google refuses what is not allowed.
+/// The account `account` as the cache knows it, if it is still signed in.
+fn signed_in_account(account: AccountId) -> Result<Option<gcal_store::Account>> {
+    Ok(open_store()?
+        .accounts()?
+        .into_iter()
+        .find(|known| known.id == account))
+}
+
 fn people_sources(scopes: Option<&[String]>) -> Vec<Permission> {
     PEOPLE
         .into_iter()
@@ -1506,12 +1544,16 @@ mod tests {
         let first = lookups.borrow_mut().take(1, people(&many));
         assert_eq!(first.len(), MAX_PICTURE_LOOKUPS);
         {
-            let _running = LookupsRunning {
+            // The event opened again while the first lookups run: nothing more starts.
+            let mut running = LookupsRunning {
                 lookups: &lookups,
                 count: first.len(),
             };
-            // The event opened again while the first lookups run: nothing more starts.
             assert!(lookups.borrow_mut().take(1, people(&many)).is_empty());
+            // One of them done: its place is free at once, not when the batch ends.
+            running.done_one();
+            assert_eq!(lookups.borrow_mut().take(2, people(&many)).len(), 1);
+            lookups.borrow_mut().running -= 1;
         }
         // Once they are done, the ones left out are looked up.
         let second = lookups.borrow_mut().take(1, people(&many));
