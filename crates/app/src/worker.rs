@@ -36,9 +36,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// How many people are suggested under a guests field.
 const SHOWN_SUGGESTIONS: usize = 8;
-/// The most pictures looked up for one request: an event can have hundreds of guests,
-/// and each lookup is a request or two to Google. Those after it show their letter.
-const MAX_PICTURES_AT_ONCE: usize = 40;
+/// The most pictures looked up at the same time, over all requests: an event can have
+/// hundreds of guests, each lookup is a request or two to Google, and an event opened
+/// again while its lookups run must not start more. Those left out show their letter
+/// and are asked for again the next time they are shown.
+const MAX_PICTURE_LOOKUPS: usize = 40;
 
 #[derive(Debug)]
 pub enum Command {
@@ -243,9 +245,68 @@ struct Worker {
     /// a suggestion is asked for with every few letters typed, and a new connection
     /// would fetch a new access token each time.
     suggesting: Rc<RefCell<Option<Suggesting>>>,
-    /// The addresses whose pictures were asked for already (in small letters), found or
-    /// not. Each is looked up once while the app runs.
-    pictures: Rc<RefCell<HashSet<String>>>,
+    /// Pictures are downloaded through a connection of their own, which follows
+    /// redirects only to Google's picture servers.
+    picture_http: HttpClient,
+    pictures: Rc<RefCell<PictureLookups>>,
+}
+
+/// What the worker knows of profile pictures while the app runs.
+#[derive(Default)]
+struct PictureLookups {
+    /// Who was looked up already through which account (addresses in small letters),
+    /// found or not. What one account knows of a person, another may not; and an
+    /// account given a new permission is asked again.
+    asked: HashSet<(AccountId, String)>,
+    /// The addresses whose picture the window has: not fetched again through any
+    /// account.
+    delivered: HashSet<String>,
+    /// Lookups started and not finished yet.
+    running: usize,
+}
+
+impl PictureLookups {
+    /// Of `people`, those to look up now through `account`, marked as asked: not
+    /// delivered, not asked through this account before, and only as many as there is
+    /// room for beside the lookups already running.
+    fn take(
+        &mut self,
+        account: AccountId,
+        people: Vec<(String, Option<String>)>,
+    ) -> Vec<(String, Option<String>)> {
+        let mut room = MAX_PICTURE_LOOKUPS.saturating_sub(self.running);
+        let mut taken = Vec::new();
+        for (email, known) in people {
+            if room == 0 {
+                break;
+            }
+            let key = email.to_lowercase();
+            if self.delivered.contains(&key) || !self.asked.insert((account, key)) {
+                continue;
+            }
+            room -= 1;
+            taken.push((email, known));
+        }
+        self.running += taken.len();
+        taken
+    }
+
+    /// Lets everyone be looked up again through `account`, whose permissions changed.
+    fn forget_account(&mut self, account: AccountId) {
+        self.asked.retain(|(of, _)| *of != account);
+    }
+}
+
+/// Counts a batch of picture lookups as running for as long as it lives.
+struct LookupsRunning<'a> {
+    lookups: &'a RefCell<PictureLookups>,
+    count: usize,
+}
+
+impl Drop for LookupsRunning<'_> {
+    fn drop(&mut self) {
+        self.lookups.borrow_mut().running -= self.count;
+    }
 }
 
 /// Counts one activity for as long as it lives, also when its task is cancelled.
@@ -279,9 +340,11 @@ async fn run(ui: Weak<AppWindow>, mut commands: UnboundedReceiver<Command>) {
         .timeout(REQUEST_TIMEOUT)
         .build()
         .unwrap_or_default();
+    let picture_http = gcal_google::picture_http_client(CONNECT_TIMEOUT, REQUEST_TIMEOUT);
     let worker = Worker {
         ui,
         http,
+        picture_http,
         activity: Rc::default(),
         sign_in_attempt: Rc::new(watch::Sender::new(0)),
         notify: Rc::default(),
@@ -601,20 +664,18 @@ impl Worker {
 
     /// Fetches the pictures of `people` (an address each, with the picture's address
     /// where it is known already) and hands each one found to the window. Each address
-    /// is tried once while the app runs, unless Google could not be reached. People
-    /// without a picture are left to the window, which shows their letter.
+    /// is tried once through each account while the app runs, unless Google could not
+    /// answer then. People without a picture are left to the window, which shows their
+    /// letter.
     async fn fetch_pictures(&self, account: AccountId, people: Vec<(String, Option<String>)>) {
-        let wanted: Vec<(String, Option<String>)> = {
-            let mut asked = self.pictures.borrow_mut();
-            people
-                .into_iter()
-                .filter(|(email, _)| asked.insert(email.to_lowercase()))
-                .take(MAX_PICTURES_AT_ONCE)
-                .collect()
-        };
+        let wanted = self.pictures.borrow_mut().take(account, people);
         if wanted.is_empty() {
             return;
         }
+        let _running = LookupsRunning {
+            lookups: &self.pictures,
+            count: wanted.len(),
+        };
         let Ok(own) = open_store().and_then(|store| {
             Ok(store
                 .accounts()?
@@ -622,12 +683,12 @@ impl Worker {
                 .find(|a| a.id == account)
                 .map(|a| a.email))
         }) else {
-            self.forget_pictures(&wanted);
+            self.forget_pictures(account, &wanted);
             return;
         };
         let Some(own) = own else { return };
         let Ok((client, sources)) = self.people_client(account).await else {
-            self.forget_pictures(&wanted);
+            self.forget_pictures(account, &wanted);
             return;
         };
         for (email, known) in wanted {
@@ -638,21 +699,25 @@ impl Worker {
             };
             let bytes = match address {
                 Ok(Some(address)) => {
-                    gcal_google::download_picture(&self.http, &address, PICTURE_SIZE).await
+                    gcal_google::download_picture(&self.picture_http, &address, PICTURE_SIZE).await
                 }
                 Ok(None) => continue,
                 Err(error) => Err(error),
             };
             let picture = match bytes {
                 Ok(bytes) => round_picture(&bytes),
-                // Not reachable now: tried again the next time it is shown.
-                Err(ApiError::Http(_) | ApiError::Auth(AuthError::Http(_))) => {
-                    self.pictures.borrow_mut().remove(&email.to_lowercase());
+                // Not reachable or busy now: tried again the next time it is shown.
+                Err(error) if error.is_transient() => {
+                    self.forget_pictures(account, &[(email, None)]);
                     continue;
                 }
                 Err(_) => continue,
             };
             if let Some(picture) = picture {
+                self.pictures
+                    .borrow_mut()
+                    .delivered
+                    .insert(email.to_lowercase());
                 let _ = self.ui.upgrade_in_event_loop(move |ui| {
                     ui.invoke_picture_arrived(email.into(), slint::Image::from_rgba8(picture));
                 });
@@ -660,11 +725,11 @@ impl Worker {
         }
     }
 
-    /// Lets the pictures of `people` be asked for again.
-    fn forget_pictures(&self, people: &[(String, Option<String>)]) {
-        let mut asked = self.pictures.borrow_mut();
+    /// Lets the pictures of `people` be asked for again through `account`.
+    fn forget_pictures(&self, account: AccountId, people: &[(String, Option<String>)]) {
+        let mut lookups = self.pictures.borrow_mut();
         for (email, _) in people {
-            asked.remove(&email.to_lowercase());
+            lookups.asked.remove(&(account, email.to_lowercase()));
         }
     }
 
@@ -706,10 +771,10 @@ impl Worker {
         if let Some(scopes) = &tokens.scopes {
             store.set_account_scopes(account, scopes)?;
         }
-        // An account signed in again may allow something else than before, its own
-        // picture among it.
+        // An account signed in again may allow something else than before: contacts,
+        // the directory, its own picture.
         self.suggesting.replace(None);
-        self.pictures.borrow_mut().remove(&email.to_lowercase());
+        self.pictures.borrow_mut().forget_account(account);
         self.data_changed();
         let result = self.sync_account(&client, &mut store, account).await;
         if let Some(problem) = sync_problem(&email, &result) {
@@ -768,8 +833,9 @@ impl Worker {
             .context("the account is no longer signed in")?;
         vault.save(email, &refresh_token).await?;
         self.suggesting.replace(None);
-        // Its own picture may be allowed now.
-        self.pictures.borrow_mut().remove(&email.to_lowercase());
+        // Contacts, the directory or its own picture may be allowed now: whoever had no
+        // picture through this account is looked up again.
+        self.pictures.borrow_mut().forget_account(account.id);
         if let Some(scopes) = &tokens.scopes {
             store.set_account_scopes(account.id, scopes)?;
             if !permission.is_in(scopes) {
@@ -1395,6 +1461,63 @@ fn restorable(mut resource: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn people(emails: &[&str]) -> Vec<(String, Option<String>)> {
+        emails
+            .iter()
+            .map(|email| (email.to_string(), None))
+            .collect()
+    }
+
+    fn emails(taken: &[(String, Option<String>)]) -> Vec<&str> {
+        taken.iter().map(|(email, _)| email.as_str()).collect()
+    }
+
+    #[test]
+    fn a_picture_is_looked_up_once_per_account_and_again_after_a_new_permission() {
+        let mut lookups = PictureLookups::default();
+        let taken = lookups.take(1, people(&["ann@x.org", "bob@x.org"]));
+        assert_eq!(emails(&taken), ["ann@x.org", "bob@x.org"]);
+        // The same people again through the same account: nothing to do, also when
+        // written in other letters.
+        assert!(lookups.take(1, people(&["Ann@X.org"])).is_empty());
+        // Another account may know them.
+        assert_eq!(
+            emails(&lookups.take(2, people(&["ann@x.org"]))),
+            ["ann@x.org"]
+        );
+        // Whose picture the window has is not fetched again through any account.
+        lookups.delivered.insert("bob@x.org".into());
+        assert!(lookups.take(3, people(&["bob@x.org"])).is_empty());
+        // An account given a new permission asks again; the others do not.
+        lookups.forget_account(1);
+        assert_eq!(
+            emails(&lookups.take(1, people(&["ann@x.org"]))),
+            ["ann@x.org"]
+        );
+        assert!(lookups.take(2, people(&["ann@x.org"])).is_empty());
+    }
+
+    #[test]
+    fn picture_lookups_running_at_once_are_bounded_over_all_requests() {
+        let lookups = RefCell::new(PictureLookups::default());
+        let many: Vec<String> = (0..100).map(|n| format!("p{n}@x.org")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let first = lookups.borrow_mut().take(1, people(&many));
+        assert_eq!(first.len(), MAX_PICTURE_LOOKUPS);
+        {
+            let _running = LookupsRunning {
+                lookups: &lookups,
+                count: first.len(),
+            };
+            // The event opened again while the first lookups run: nothing more starts.
+            assert!(lookups.borrow_mut().take(1, people(&many)).is_empty());
+        }
+        // Once they are done, the ones left out are looked up.
+        let second = lookups.borrow_mut().take(1, people(&many));
+        assert_eq!(second.len(), MAX_PICTURE_LOOKUPS);
+        assert_eq!(second[0].0, format!("p{}@x.org", MAX_PICTURE_LOOKUPS));
+    }
 
     #[test]
     fn an_occurrence_is_changed_only_if_it_still_has_what_the_window_saw() {
