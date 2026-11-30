@@ -9,83 +9,86 @@ This file is the owner's checklist. What is written here about Google's rules co
 Google's pages as read in November 2026; the Cloud Console says what is asked for at the
 time, and it has the last word.
 
-## Where it stands (2026-11-19, evening)
+## Where it stands (2026-11-30)
 
-**Submitted on 2026-11-19 at about 21:47**: the branding and the four scopes are with
-Google's reviewers ("Your branding and data access are currently under review" in the
-Verification Center). The second automatic branding check had been refused like the
-first, so the branding went in as an appeal ("The finding is incorrect"), with the
-explanation that both Search Console properties are verified by the account that owns
-the project and that a Domain property is impossible for `github.io`. The appeal and the
-scope review are one submission: Google's form does not take the appeal alone. Sent with
-it: the scope reasons below (in one text, as the form has one box for all sensitive
-scopes), the demo video, and "No" to the questionnaire (not personal, not internal, not
-only for testing, not a WordPress plugin). Google says 2–3 business days for the branding
-review; the scopes commonly take longer. What is left: answer Google's e-mails; then
-steps 1–3 below are history.
+**Submitted on 2026-11-19 at about 21:47** (branding as an appeal, since the automatic
+check refused the `github.io` homepage twice; the four scopes below; the first video;
+"No" to the whole questionnaire).
 
-Everything is prepared; nothing has been sent to Google's reviewers yet. One automatic
-check stands in the way, and it has a waiting time.
+**Google's answer, 2026-11-21:** an automated e-mail with Google's whole checklist
+(least privilege, production-ready scopes, a reason per scope saying why nothing
+narrower works, a video showing every scope at work and each write reflected in the
+user's Google account, consent page with every scope readable, test access, a privacy
+policy covering access, use, sharing, protection, retention and deletion). It names no
+finding, but the review does not go on until the request is updated or the e-mail is
+answered. Measured against it, the first submission falls short in three ways: the
+video never shows a change in Google Calendar itself, never shows the directory at
+work, and never shows the directory's consent page; the privacy policy said little
+about protection and retention.
 
-**Next, from the afternoon of 2026-11-19:**
+**Decided by the owner, 2026-11-30:**
 
-1. Open the Cloud Console, project `gcal-client-dev`: **Google Auth Platform →
-   Branding**, the "Information and summary" icon at the top right, **Verify branding**.
-   It takes up to five minutes.
-   - It passed: go on with step 2.
-   - "The website of your home page URL … is not registered to you" again: the waiting
-     time is not over, or Google does not take a `github.io` address. Wait another day
-     once; if it still fails, choose "I believe the issues found are incorrect" in the
-     issues dialog and say that both `https://vsisl.github.io/` and
-     `https://vsisl.github.io/gcal-client/` are verified properties of this Google
-     account in Search Console. The last resort is a domain of the owner's own, pointed
-     at the same pages.
-2. **Verification Center → Prepare for verification** (greyed out until step 1 has
-   passed). It asks for:
-   - the reason for each scope: the texts in the table below;
-   - for `directory.readonly`, add: "It only has an effect for Google Workspace
-     accounts and is off unless the user turns it on in Settings → Permissions. The
-     video shows that page; the account in the video is not a Workspace account.";
-   - the demo video: the unlisted YouTube link, which the owner has. It is not written
-     here: this file is public, and the video shows a test account's address.
-3. **Submit**, and answer Google's questions by e-mail.
+- **Keep the full `calendar` scope.** The narrower `calendar.events` +
+  `calendar.calendarlist` would cover what the app does today; the full scope is kept
+  because the app is to have the web app's features, and the next milestones need
+  calendars, sharing and settings (M7), free/busy (M4) and settings (M2). The reason
+  given to Google says so openly (table below). If Google insists on narrower scopes,
+  switch to those two; the code uses nothing else today.
+- **The directory stays**, and is shown at work in the video with the owner's own
+  Workspace account, read-only; the owner blurs personal data before uploading.
+- **Profile pictures go into this round** (`userinfo.profile`, not sensitive), so that
+  the branch needs no round of its own later.
 
-If Google asks to see the directory in use, record a second clip with a Workspace
-account (see "The video" below for how the first was made).
+**Next:**
+
+1. Merge PR #22 (`release-appimage`) and then the profile pictures (issue #26) into
+   `main`, each through its pull request with a Codex review; then switch GitHub Pages
+   to `main` (Settings → Pages), so that the new privacy policy is online.
+2. **Data Access**: add `https://www.googleapis.com/auth/userinfo.profile`; replace the
+   reasons with the table below.
+3. Record the new video (below, "The second video"), upload it unlisted.
+4. **Verification Center**: update the request with the new reasons and the new video,
+   and answer Google's e-mail with the text in "The answer to Google".
 
 ## What Google will look at
 
-The app asks for four permissions, all of the kind Google calls **sensitive** (none is
-"restricted", so no paid security assessment is needed):
+Five permissions. Four are **sensitive** (none is "restricted", so no paid security
+assessment is needed); `userinfo.profile` is not sensitive and needs no reason.
 
 | Scope | Why the app needs it (the text to give Google) |
 |---|---|
-| `https://www.googleapis.com/auth/calendar` | The app is a full calendar client: it shows the user's calendars and events and lets them create, edit, move and delete events, answer invitations, invite guests and add calendars to their list. Read-only or events-only scopes would not allow this. |
-| `https://www.googleapis.com/auth/contacts.readonly` | When the user types a name in an event's guests field, the app suggests matching contacts (name and e-mail address). Nothing is stored. |
-| `https://www.googleapis.com/auth/contacts.other.readonly` | The same suggestions for people the user has corresponded with but not saved as contacts, as Google Calendar's own guests field offers. Nothing is stored. |
-| `https://www.googleapis.com/auth/directory.readonly` | The same suggestions for colleagues in a Workspace organisation's directory. Asked for only when the user chooses it in the settings. Nothing is stored. |
+| `https://www.googleapis.com/auth/calendar` | gcal-client is a desktop replacement for the Google Calendar website, for people with several Google accounts. Today it shows all the calendars of each account, lets the user create, edit, move and delete events (also single occurrences and parts of repeating series), answer invitations, invite guests, add video meetings, and add calendars to the list or take them off. The narrower calendar.events and calendar.calendarlist scopes would cover only these; the app's published roadmap (the features of the Calendar website, which users expect from it) adds creating and deleting calendars, sharing them, the user's calendar settings and free/busy times for finding a meeting time, which need calendar.calendars, calendar.acls, calendar.settings.readonly and calendar.freebusy. Asking for the one scope that covers the Calendar website's functions avoids asking every user for a new permission with each of these features. |
+| `https://www.googleapis.com/auth/contacts.readonly` | When the user types a name in an event's guests field, the app suggests matching contacts (name, e-mail address and picture), as Google Calendar's own guests field does, and shows the pictures of an event's guests who are among the contacts. Read-only; nothing is stored, pictures are kept in memory while the app runs. Optional: the app works without it. |
+| `https://www.googleapis.com/auth/contacts.other.readonly` | The same suggestions (name and e-mail address) for people the user has corresponded with but not saved as contacts, as Google Calendar's own guests field offers. Read-only; nothing is stored. Optional. |
+| `https://www.googleapis.com/auth/directory.readonly` | The same suggestions and pictures for colleagues in the user's Google Workspace directory, as Google Calendar offers in a Workspace organisation. Asked for only when the user turns it on in Settings → Permissions, never at sign-in. Read-only; nothing is stored. |
+| `https://www.googleapis.com/auth/userinfo.profile` | The account's own profile picture, shown by each account in the side panel. |
 
-## After the review: profile pictures
+## The answer to Google
 
-The app now also shows profile pictures (branch `profile-pictures`), which changes what
-was submitted. By the owner's decision, nothing of this goes to Google while the review
-runs, so as not to delay it. Once Google has approved:
+To be sent once steps 1–4 above are done, as a reply to the e-mail of 2026-11-21:
 
-1. **Data Access**: add `https://www.googleapis.com/auth/userinfo.profile` (the
-   account's own picture). It is not sensitive, so it needs no reason and no review of
-   its own.
-2. **Data Access → reasons**: the contacts now also give pictures. Replace the
-   `contacts.readonly` part of the submitted text with: "When the user types a name in
-   an event's guests field, the app suggests matching contacts (name, e-mail and
-   picture), and shows the pictures of an event's guests who are among the contacts.
-   Nothing is stored; pictures are kept in memory while the app runs." The
-   `directory.readonly` part likewise: "the same suggestions and pictures for
-   colleagues …".
-3. Merge the branch, so that the privacy policy that says this goes online with it
-   (GitHub Pages serves `docs/`).
-
-If Google asks again about the scopes after that, the video does not show pictures yet:
-a new clip may be wanted.
+> Hello,
+>
+> Thank you for the checklist. We have gone through it and updated the request:
+>
+> - Scopes: each scope's reason now says which feature uses it and why a narrower one
+>   is not used. All scopes are used by released features; contacts, other contacts,
+>   the directory and the profile picture are optional and asked for incrementally.
+> - Demo video (new link in the request): the consent page with every scope shown, each
+>   write (create, edit, move, delete an event; add and remove a calendar) followed by
+>   the same change in Google Calendar on the web, the contact and other-contact
+>   suggestions, the directory in use with a Workspace account, and the profile
+>   pictures.
+> - Privacy policy (https://vsisl.github.io/gcal-client/privacy): now with sections on
+>   data accessed, its use, sharing, protection, and retention and deletion, and the
+>   Limited Use statement.
+> - Access: gcal-client is a desktop app (Linux) with no account system or server of its
+>   own; the user signs in with Google only. The entry point is "Add account" in the
+>   app's side panel. Source and build steps: https://github.com/vsisl/gcal-client. We
+>   can provide a ready build with the project's sign-in key on request.
+> - No restricted scopes, no AI/ML use, no Data Portability, Gmail, Drive or Photos APIs.
+>
+> Best regards
 
 ## Checklist
 
@@ -158,6 +161,38 @@ retake:
 
 The script is not in the repository: it was written for the one take and types letters
 that fit one account's contacts.
+
+### The second video (for Google's checklist of 2026-11-21)
+
+What it must show that the first did not: every write followed by the same change in
+Google Calendar on the web, every scope at work, and every consent page with all scopes
+readable ("Show all services" opened, if Google folds them). In order:
+
+1. **Sign-in** with the test account (English consent page) from a new, empty data
+   folder: the consent page asks for calendar, contacts, other contacts and the profile.
+   The account's picture then shows in the side panel (the test account needs one).
+2. **Writes, each checked on the web**, with Google Calendar open in the browser as the
+   same test account, refreshed after each step: create "AT demo event", rename it,
+   move it, delete it; "Add a calendar" with a public holiday calendar, then take it
+   off. Guests only from `@example.com`, and every question about e-mails answered
+   "Don't send".
+3. **Contacts**: type a contact's letters in a new event's guests field (suggestion with
+   picture), then an other contact's; Cancel.
+4. **Directory**, with the owner's own Workspace account, read-only: "Add account"
+   (multiple accounts are the app's point), its consent page, then Settings →
+   Permissions → "Allow" for the directory, its consent page, then a colleague's name
+   typed in a new event's guests field of that account, a suggestion with a picture,
+   and Cancel. Nothing is written with this account. Its calendars appear on screen;
+   the owner blurs them and every colleague's name before uploading.
+
+Before recording:
+
+- The Workspace's admin may block apps Google has not verified; then the owner's
+  sign-in fails at the consent page, and the directory needs an account of a
+  Workspace without that block (a trial).
+- The keyring is the real one: the Workspace account's sign-in made by the test app
+  replaces the one of the owner's own app. Never press "Remove account" in the test
+  app: it deletes that sign-in.
 
 After verification:
 
