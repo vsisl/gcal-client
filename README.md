@@ -13,12 +13,13 @@ accounts in one view, the way the phone app does and the web interface does not.
 - **Private**: it talks to Google and to nothing else. No statistics, no crash reports,
   no update checks.
 
-![The week view with the calendars of two accounts](docs/screenshots/week.png)
+![The week view with the calendars of two accounts](screenshots/week.png)
 
-<sub>Made-up data. More pictures: [month](docs/screenshots/month.png),
-[an event](docs/screenshots/details.png), [the editor](docs/screenshots/editor.png).</sub>
+<sub>Made-up data. More pictures: [month](screenshots/month.png),
+[an event](screenshots/details.png), [the editor](screenshots/editor.png).</sub>
 
 Not affiliated with or endorsed by Google. Google Calendar is a trademark of Google LLC.
+Homepage: <https://www.vaclavsisl.cz/projects/gcal-client>.
 
 **Status:** early development. Linux only so far. `gcal-client` is a
 working name.
@@ -152,7 +153,8 @@ gcal-client logout <email>   remove an account and its cached data
 
 The app talks to Google's servers and to nothing else. What it fetches stays on your
 computer; nothing is sent to the author or to anyone else. The details, including what
-each Google permission is used for, are in [docs/privacy.md](docs/privacy.md).
+each Google permission is used for, are in the
+[privacy policy](https://www.vaclavsisl.cz/projects/gcal-client/privacy).
 
 ## Building from source
 

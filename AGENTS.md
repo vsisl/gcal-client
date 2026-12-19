@@ -26,6 +26,10 @@ Made by the owner; do not reopen them without being asked.
 - The Google sign-in key is never in the repository (Google's terms forbid it); each
   developer has one in `~/.config/gcal-client/client.toml`. Google's review of the app
   is part of M8.
+- The homepage (https://www.vaclavsisl.cz/projects/gcal-client) and the privacy policy
+  (…/privacy) are on the owner's own domain, as Google's review requires, and are kept
+  in the owner's website repository (`VS-des-website`), not here. A change of what the
+  app reads from Google or keeps needs a change of the policy there.
 - Packaging: an AppImage first, published as GitHub releases and updated through
   Gear Lever (`packaging/`, `.github/workflows/release.yml`); a Flatpak later.
   English, with every string in `.slint` marked `@tr`.
@@ -38,8 +42,7 @@ Made by the owner; do not reopen them without being asked.
 - Commit dead ends and their fixes too (what was tried, the error, what replaced it), so
   the history shows the path. Never squash.
 - Pictures and other binary files are kept with Git LFS (`.gitattributes`); run
-  `git lfs install` once in a new clone. Nothing under `docs/` that GitHub Pages must
-  serve may be one of them: Pages does not serve LFS files.
+  `git lfs install` once in a new clone.
 - Ask before pushing. Pull requests are merged with a merge commit.
 - Everything reaches `main` through a pull request, and every pull request gets a Codex
   review before it is merged, however small it is:
@@ -107,7 +110,7 @@ requests.
 | `crates/app/ui/app.slint` | The whole window |
 | `tools/e2e` | End-to-end scripts that drive the window against a test account |
 | `packaging` | The icon, the launcher's entry, the AppStream metadata, and the script that packs the AppImage |
-| `docs` | The homepage and the privacy policy (everything here is served by GitHub Pages) |
+| `screenshots` | The README's pictures, taken by `tools/demo` |
 | `tools/demo` | Made-up data (two accounts, no real ones) and the script that takes the README's screenshots from it |
 | `plans` | Design and per-milestone plans, and the owner's checklist for Google's review (kept off the website) |
 | `spikes` | Throwaway experiments from M0; not part of the workspace's product |
