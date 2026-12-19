@@ -9,7 +9,43 @@ This file is the owner's checklist. What is written here about Google's rules co
 Google's pages as read in November 2026; the Cloud Console says what is asked for at the
 time, and it has the last word.
 
-## Where it stands (2026-11-30)
+## Where it stands (2026-12-19)
+
+**Google's answer, December 2026:** the homepage and privacy policy "should not be
+hosted on a third-party hosting platform where you can't verify that you own your
+subdomain" (`vsisl.github.io`). Update them in the Cloud Console to URLs on a verified
+domain that the owner owns, then **reply to that e-mail** to confirm, or the review
+does not go on.
+
+**Done 2026-12-19:** both pages moved to the owner's website (repository
+`VS-des-website`, deployed with the Ansible tag `web-vaclavsisl` of
+`MP-webserver-setup`), and the website was removed from this repository:
+
+- Homepage: `https://www.vaclavsisl.cz/projects/gcal-client`
+- Privacy policy: `https://www.vaclavsisl.cz/projects/gcal-client/privacy` (same text,
+  plus a section on the website itself, which uses Google Analytics after consent)
+
+**Next:**
+
+1. ~~Deploy the website (merge `gcal-client-pages` into `main`, push, run the tag) and
+   check that both URLs answer 200 over HTTPS.~~ Done 2026-12-19 (website commit
+   72f7bdc): both answer 200, the bare domain redirects to `www`.
+2. ~~**Search Console**: a *Domain* property `vaclavsisl.cz`.~~ Already there: added
+   on 2025-11-17, "You are a verified owner", same Google account as the Cloud project.
+3. ~~**Branding** (Cloud Console, project `gcal-client-dev`): the two URLs above;
+   authorised domains: add `vaclavsisl.cz`, remove `vsisl.github.io`.~~ Saved on
+   2026-12-19 at about 20:51; the Console asked to confirm that this updates the
+   pending verification request. No "Verify branding" or "Publish branding" button is
+   offered while the request is under review: the Verification Center says "Your
+   branding and data access are currently under review", with "Homepage requirements"
+   as the step in progress. If a "Publish branding" button appears after Google's
+   check, press it within seven days (Google's instructions), or the values stay a
+   draft.
+4. Reply to Google's e-mail with the text in "The answer to the hosting finding".
+5. Merge this repository's pull request, then switch GitHub Pages off
+   (`gh api -X DELETE repos/vsisl/gcal-client/pages`).
+
+## Where it stood (2026-11-30)
 
 **Submitted on 2026-11-19 at about 21:47** (branding as an appeal, since the automatic
 check refused the `github.io` homepage twice; the four scopes below; the first video;
@@ -94,7 +130,7 @@ To be sent once steps 1–4 above are done, as a reply to the e-mail of 2026-11-
 >   the same change in Google Calendar on the web, the contact and other-contact
 >   suggestions, the directory in use with a Workspace account, and the profile
 >   pictures.
-> - Privacy policy (https://vsisl.github.io/gcal-client/privacy): now with sections on
+> - Privacy policy (https://www.vaclavsisl.cz/projects/gcal-client/privacy): now with sections on
 >   data accessed, its use, sharing, protection, and retention and deletion, and the
 >   Limited Use statement.
 > - Access: gcal-client is a desktop app (Linux) with no account system or server of its
@@ -105,12 +141,32 @@ To be sent once steps 1–4 above are done, as a reply to the e-mail of 2026-11-
 >
 > Best regards
 
+## The answer to the hosting finding
+
+To be sent once steps 1–3 of "Where it stands" are done, as a reply to Google's e-mail
+of December 2026:
+
+> Hello,
+>
+> Thank you. The homepage and the privacy policy are now hosted on a domain that we own
+> and have verified in Google Search Console:
+>
+> - Homepage: https://www.vaclavsisl.cz/projects/gcal-client
+> - Privacy policy: https://www.vaclavsisl.cz/projects/gcal-client/privacy
+>
+> The Branding page of the project in the Cloud Console is updated with these URLs and
+> the authorised domain vaclavsisl.cz, and the request is submitted again.
+>
+> Best regards
+
 ## Checklist
 
 Done in the repository:
 
-- [x] A privacy policy: [docs/privacy.md](../docs/privacy.md).
-- [x] A homepage: [docs/index.md](../docs/index.md) (to be served by GitHub Pages, below).
+- [x] A privacy policy and a homepage: since 2026-12-19 in the website repository
+      `VS-des-website` (`app/projects/gcal-client/`), served at
+      `https://www.vaclavsisl.cz/projects/gcal-client` and `…/privacy`. Before that
+      they were `docs/` here, served by GitHub Pages; Google refused that host.
 - [x] The app shows what each permission is for (Settings → Permissions…), and works
       without the optional ones.
 - [x] An icon of the app's own, without anything of Google's.
@@ -122,13 +178,17 @@ For the owner:
       contains a Google product name or could be taken for one, and "gcal" may be
       judged too close; if so, the name changes then (it is on the consent page, in the
       launcher and in the AppImage's file name) and the app is submitted again.
-- [x] **The repository is public** (2026-11-18) and GitHub Pages serves the `docs`
+- [x] *(Replaced on 2026-12-19, see "Where it stands"; kept for the history.)*
+      **The repository is public** (2026-11-18) and GitHub Pages serves the `docs`
       folder: the homepage is `https://vsisl.github.io/gcal-client/` and the policy
       `https://vsisl.github.io/gcal-client/privacy`. Until the going-public pull request
       is merged, Pages is set to the branch `release-appimage`; after the merge it must
       be switched to `main` (Settings → Pages), or the site goes away with the branch.
-- [x] **The homepage is proved to be the owner's** in Google Search Console
-      (2026-11-18): the address is a "URL prefix" property, verified by the file
+- [ ] **The domain `vaclavsisl.cz` is proved to be the owner's** in Google Search
+      Console (a Domain property, DNS TXT record), by the account that owns the Cloud
+      project. Needed for the new homepage.
+- [x] *(Replaced, as above.)* **The homepage is proved to be the owner's** in Google
+      Search Console (2026-11-18): the address is a "URL prefix" property, verified by the file
       `docs/google7d20fb683ac7b8d5.html`, which must stay. The whole site
       `https://vsisl.github.io/` is verified too, by the same file in the repository
       `vsisl.github.io`, because the authorised domain is the site and not the path.
@@ -142,8 +202,11 @@ For the owner:
       Google account that owns the Cloud project, so neither the waiting time nor a
       wrong account explains it. The scopes cannot be submitted before it passes. See "Where it stands" above for what to do with either answer.
 - [x] In the Cloud Console (project `gcal-client-dev`), under **Google Auth Platform →
-      Branding**: the app's name, the support e-mail address, the icon (120 px), the
-      homepage, the privacy policy, and the authorised domain `vsisl.github.io`.
+      Branding**: the app's name, the support e-mail address and the icon (120 px).
+- [ ] Under **Branding**, the new homepage `https://www.vaclavsisl.cz/projects/gcal-client`,
+      the privacy policy `https://www.vaclavsisl.cz/projects/gcal-client/privacy` and the
+      authorised domain `vaclavsisl.cz` (replacing `vsisl.github.io`, used until
+      2026-12-19); then verified and published (step 3 of "Where it stands").
 - [x] Under **Data access**: the four scopes above are registered. Their reasons are
       asked for when the app is submitted.
 - [x] Under **Audience**: the app is published ("In production", 2026-11-18). Sign-ins
