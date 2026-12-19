@@ -10,7 +10,7 @@ accounts are signed in nowhere:
         XDG_CONFIG_HOME=<an empty folder> <scratch folder>/gcal-uitest
 
 Changes nothing: what it opens it closes with Escape. The README's pictures are in
-docs/screenshots.
+screenshots/.
 """
 import sys
 import time
