@@ -1282,12 +1282,13 @@ mod tests {
 
     #[test]
     fn a_picture_goes_only_with_the_records_own_address() {
-        // A directory profile with the person's private address beside the work one.
+        // A directory profile with the person's private address beside the work one. The
+        // private one is first: the mark decides, not the place in the list.
         let answer = json!({"people": [{
             "names": [{"displayName": "Ann Lee"}],
             "emailAddresses": [
-                {"value": "ann@work.example", "metadata": {"primary": true}},
-                {"value": "ann.lee@gmail.example", "metadata": {}}
+                {"value": "ann.lee@gmail.example", "metadata": {}},
+                {"value": "ann@work.example", "metadata": {"primary": true}}
             ],
             "photos": [{"url": "https://lh3.googleusercontent.com/work"}]
         }, {
@@ -1302,11 +1303,11 @@ mod tests {
         assert_eq!(
             found,
             [
+                ("ann.lee@gmail.example".to_owned(), None),
                 (
                     "ann@work.example".to_owned(),
                     Some("https://lh3.googleusercontent.com/work".to_owned())
                 ),
-                ("ann.lee@gmail.example".to_owned(), None),
                 (
                     "bob@x.org".to_owned(),
                     Some("https://lh3.googleusercontent.com/bob".to_owned())
