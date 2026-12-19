@@ -30,13 +30,17 @@ does not go on.
 1. ~~Deploy the website (merge `gcal-client-pages` into `main`, push, run the tag) and
    check that both URLs answer 200 over HTTPS.~~ Done 2026-12-19 (website commit
    72f7bdc): both answer 200, the bare domain redirects to `www`.
-2. **Search Console**: add a *Domain* property `vaclavsisl.cz`, verified by a DNS TXT
-   record at the registrar, with the Google account that owns the Cloud project.
-3. **Branding** (Cloud Console, project `gcal-client-dev`): the two URLs above;
-   authorised domains: add `vaclavsisl.cz`, remove `vsisl.github.io`. Save, then
-   "Verify branding". Once the check passes, press **"Publish branding"** (Google's
-   instructions say it must be done within seven days, or the new values stay a
-   draft), and check in the Verification Center that the branding shows as verified.
+2. ~~**Search Console**: a *Domain* property `vaclavsisl.cz`.~~ Already there: added
+   on 2025-11-17, "You are a verified owner", same Google account as the Cloud project.
+3. ~~**Branding** (Cloud Console, project `gcal-client-dev`): the two URLs above;
+   authorised domains: add `vaclavsisl.cz`, remove `vsisl.github.io`.~~ Saved on
+   2026-12-19 at about 20:51; the Console asked to confirm that this updates the
+   pending verification request. No "Verify branding" or "Publish branding" button is
+   offered while the request is under review: the Verification Center says "Your
+   branding and data access are currently under review", with "Homepage requirements"
+   as the step in progress. If a "Publish branding" button appears after Google's
+   check, press it within seven days (Google's instructions), or the values stay a
+   draft.
 4. Reply to Google's e-mail with the text in "The answer to the hosting finding".
 5. Merge this repository's pull request, then switch GitHub Pages off
    (`gh api -X DELETE repos/vsisl/gcal-client/pages`).
