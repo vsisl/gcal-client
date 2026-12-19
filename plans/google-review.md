@@ -33,7 +33,9 @@ does not go on.
    record at the registrar, with the Google account that owns the Cloud project.
 3. **Branding** (Cloud Console, project `gcal-client-dev`): the two URLs above;
    authorised domains: add `vaclavsisl.cz`, remove `vsisl.github.io`. Save, then
-   "Verify branding".
+   "Verify branding". Once the check passes, press **"Publish branding"** (Google's
+   instructions say it must be done within seven days, or the new values stay a
+   draft), and check in the Verification Center that the branding shows as verified.
 4. Reply to Google's e-mail with the text in "The answer to the hosting finding".
 5. Merge this repository's pull request, then switch GitHub Pages off
    (`gh api -X DELETE repos/vsisl/gcal-client/pages`).
@@ -195,8 +197,11 @@ For the owner:
       Google account that owns the Cloud project, so neither the waiting time nor a
       wrong account explains it. The scopes cannot be submitted before it passes. See "Where it stands" above for what to do with either answer.
 - [x] In the Cloud Console (project `gcal-client-dev`), under **Google Auth Platform →
-      Branding**: the app's name, the support e-mail address, the icon (120 px), the
-      homepage, the privacy policy, and the authorised domain `vsisl.github.io`.
+      Branding**: the app's name, the support e-mail address and the icon (120 px).
+- [ ] Under **Branding**, the new homepage `https://www.vaclavsisl.cz/projects/gcal-client`,
+      the privacy policy `https://www.vaclavsisl.cz/projects/gcal-client/privacy` and the
+      authorised domain `vaclavsisl.cz` (replacing `vsisl.github.io`, used until
+      2026-12-19); then verified and published (step 3 of "Where it stands").
 - [x] Under **Data access**: the four scopes above are registered. Their reasons are
       asked for when the app is submitted.
 - [x] Under **Audience**: the app is published ("In production", 2026-11-18). Sign-ins
