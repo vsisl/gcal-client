@@ -27,8 +27,9 @@ does not go on.
 
 **Next:**
 
-1. Deploy the website (merge `gcal-client-pages` into `main`, push, run the tag) and
-   check that both URLs answer 200 over HTTPS.
+1. ~~Deploy the website (merge `gcal-client-pages` into `main`, push, run the tag) and
+   check that both URLs answer 200 over HTTPS.~~ Done 2026-12-19 (website commit
+   72f7bdc): both answer 200, the bare domain redirects to `www`.
 2. **Search Console**: add a *Domain* property `vaclavsisl.cz`, verified by a DNS TXT
    record at the registrar, with the Google account that owns the Cloud project.
 3. **Branding** (Cloud Console, project `gcal-client-dev`): the two URLs above;
