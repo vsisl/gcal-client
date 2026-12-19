@@ -98,9 +98,10 @@ me when allowed): merge to `main`, push, run the Ansible tag `web-vaclavsisl` in
   and dark theme and on a narrow window; look at the screenshots; check every link and
   image (no 404 in the network log); check `/projects/gcal-client/` (trailing slash)
   too, and fix in `nginx.conf` if it gives 404.
-- Text check: diff the policy page's text against `docs/privacy.md`; only the new
-  section and the date may differ.
-- After deploy: `curl -sI` the two live URLs (200, HTTPS), and `vaclavsisl.cz/projects/
-  gcal-client` redirects to `www`.
+- Text check: diff the policy page's text against `docs/privacy.md` as it was before the
+  move (`git show af25277:docs/privacy.md`); only the new section, the date and the
+  contact address may differ.
+- After deploy: `curl -sI` the two live URLs (200, HTTPS), and
+  `https://vaclavsisl.cz/projects/gcal-client` redirects to `www`.
 - gcal-client: the three cargo checks; README image links render on the PR's GitHub
   page.
