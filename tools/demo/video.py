@@ -95,10 +95,12 @@ def must(what, cond, timeout=60):
 
 
 def type_slowly(text):
-    # Slower than the tests: the video should let a viewer read what is typed.
+    # About as fast as a person types: key() of the tests waits 0.3 s after each key,
+    # which looked slow in the video.
     for ch in text:
-        key(ch)
-        time.sleep(0.1)
+        call("dispatch_key_event", windowHandle=W, text=ch)
+        time.sleep(0.06)
+    time.sleep(0.3)
 
 
 def editor_closed():
@@ -128,8 +130,7 @@ def suggest(letters):
     pause(f"The suggestions for {letters!r} are on screen (with a picture, if the person has one).")
     click("TextInput", GUESTS_HINT)
     key(END)
-    for _ in letters:
-        key(BACK)
+    type_slowly(BACK * len(letters))
 
 
 # Before anything: an empty data folder, so that nothing real is on screen and every
