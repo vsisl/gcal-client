@@ -9,9 +9,15 @@ This file is the owner's checklist. What is written here about Google's rules co
 Google's pages as read in November 2026; the Cloud Console says what is asked for at the
 time, and it has the last word.
 
-## Where it stands (2026-12-19)
+## Where it stands (2026-12-20)
 
-**Google's answer, December 2026:** the homepage and privacy policy "should not be
+**Still open: the answer to the checklist of 2026-11-21** (section "Where it stood"
+below): the second video (decided 2026-12-20: with the owner's real Workspace account,
+blurred afterwards; the full `calendar` scope is kept), then the request updated with
+its link, then the reply in "The answer to Google". The scripts for it are
+`tools/demo/video.py` and `tools/demo/blur.py` ("The second video").
+
+**Google's answer of 2026-12-01:** the homepage and privacy policy "should not be
 hosted on a third-party hosting platform where you can't verify that you own your
 subdomain" (`vsisl.github.io`). Update them in the Cloud Console to URLs on a verified
 domain that the owner owns, then **reply to that e-mail** to confirm, or the review
@@ -144,7 +150,7 @@ To be sent once steps 1–4 above are done, as a reply to the e-mail of 2026-11-
 ## The answer to the hosting finding
 
 To be sent once steps 1–3 of "Where it stands" are done, as a reply to Google's e-mail
-of December 2026:
+of 2026-12-01 (sent by the owner on 2026-12-20):
 
 > Hello,
 >
@@ -271,6 +277,38 @@ Before recording:
 - The keyring is the real one: the Workspace account's sign-in made by the test app
   replaces the one of the owner's own app. Never press "Remove account" in the test
   app: it deletes that sign-in.
+- The test account needs a saved contact and an "other contact" (someone it has
+  e-mailed), each with letters that bring up only that person, and a profile picture.
+
+Recording (`tools/demo/video.py` drives the app; it pauses for Enter at each step):
+
+```sh
+# The test build (AGENTS.md, "Driving the window"), on a NEW, EMPTY data folder:
+SLINT_MCP_PORT=8766 XDG_DATA_HOME=<new folder> <scratch folder>/gcal-uitest &
+python3 tools/demo/video.py <screenshot folder> <new folder>/gcal-client/cache.db \
+    <test account> <contact letters> <other-contact letters> \
+    <Workspace account> <colleague letters>
+```
+
+At each pause: do what it asks in the browser, click the app window's title bar (the
+app takes keys only while its window is active), and press Enter in the terminal. The
+screen is recorded with GNOME's recorder (Ctrl+Shift+Alt+R), which writes to
+`~/Videos/Screencasts`. Afterwards stop the app with `pkill -x gcal-uitest`.
+
+Blurring (`tools/demo/blur.py`, ffmpeg only, nothing leaves the computer):
+
+```sh
+# A still at a given second, to measure the rectangles on (video pixels):
+python3 tools/demo/blur.py frame <recording> 95 frame-95.png
+# The rectangles with their times, in regions.json:
+#   [{"x": 0, "y": 120, "w": 420, "h": 700, "from": 90, "to": 140}, ...]
+python3 tools/demo/blur.py blur <recording> regions.json <blurred video>
+```
+
+What to blur: from the Workspace account's sign-in on, its calendars and events in
+the side panel and the grid, and every colleague's name and address in the
+suggestions. Check the blurred video where each region starts and ends, then upload it
+to YouTube as unlisted. Its test: `uvx pytest tools/demo/test_blur.py`.
 
 After verification:
 
