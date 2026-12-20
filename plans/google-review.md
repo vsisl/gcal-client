@@ -311,6 +311,18 @@ the side panel and the grid, and every colleague's name and address in the
 suggestions. Check the blurred video where each region starts and ends, then upload it
 to YouTube as unlisted. Its test: `uvx pytest tools/demo/test_blur.py`.
 
+The take of 2026-12-20 (the owner's personal account in place of the test account, a
+one-time exception, and the Workspace account) also needed, besides the calendars and
+events of both accounts in the app and on the web: the browser's new-tab shortcuts, the
+other accounts on "Choose an account", the password manager's list of saved logins
+under the password field, a refused security code, and the phone models on the 2-step
+page. What must stay readable: "AT demo event" (the web's evening rows and its details
+card), the dialogs, the consent pages, the permissions page and the accounts' own
+addresses. The regions (67, with their times) were made by a small script outside the
+repository, as they belong to that one recording. To find the times, take single
+frames with `blur.py frame`: a recording writes a frame only when the screen changes,
+and ffmpeg's `fps` filter puts such frames at wrong times.
+
 After verification:
 
 - [ ] Put the verified key into the releases. Google's terms do not let it be written
