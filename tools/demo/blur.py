@@ -46,10 +46,13 @@ def filter_graph(regions, strength=STRENGTH):
     the same place during its time only."""
     n = len(regions)
     parts = [f"[0:v]split={n + 1}[v0]" + "".join(f"[c{i}]" for i in range(n))]
-    # The blur's radius may not exceed half the rectangle's shorter side.
-    for i, (x, y, w, h, _, _) in enumerate(regions):
+    # The blur's radius may not exceed half the rectangle's shorter side. The blur too runs
+    # only in its time: a recording with dozens of regions otherwise blurs every one of
+    # them on every frame (35 minutes for a 7-minute video with 66 regions).
+    for i, (x, y, w, h, start, end) in enumerate(regions):
         radius = max(1, min(strength, (min(w, h) - 1) // 2))
-        parts.append(f"[c{i}]crop={w}:{h}:{x}:{y},boxblur={radius}:2[b{i}]")
+        parts.append(f"[c{i}]crop={w}:{h}:{x}:{y},"
+                     f"boxblur={radius}:2:enable='between(t,{start},{end})'[b{i}]")
     for i, (x, y, _, _, start, end) in enumerate(regions):
         out = "out" if i == n - 1 else f"v{i + 1}"
         parts.append(f"[v{i}][b{i}]overlay={x}:{y}:enable='between(t,{start},{end})'[{out}]")
@@ -61,7 +64,9 @@ def blur(video, regions_file, output):
         regions = regions_from(json.load(f))
     subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", video,
                     "-filter_complex", filter_graph(regions), "-map", "[out]", "-map", "0:a?",
-                    "-c:a", "copy", output], check=True)
+                    # Every frame with its own time: a screen recording has a variable
+                    # rate, which ffmpeg would otherwise make fixed, dropping frames.
+                    "-fps_mode", "passthrough", "-c:a", "copy", output], check=True)
 
 
 def frame(video, seconds, picture):

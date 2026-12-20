@@ -44,6 +44,31 @@ def detail(path, x, y, w, h):
     return sum(abs(raw[i] - raw[i + 1]) for i in range(len(raw) - 1)) / len(raw)
 
 
+def frames(path):
+    return int(subprocess.run(["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v",
+                               "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", str(path)],
+                              capture_output=True, text=True, check=True).stdout.strip())
+
+
+@needs_ffmpeg
+def test_keeps_every_frame_of_a_recording_with_a_variable_frame_rate(tmp_path):
+    # GNOME's recorder writes a frame only when the screen changes, in bursts, with a time
+    # base of 1/10000 s. A first version let ffmpeg turn that into a fixed rate (the
+    # average one) and lost a third of a recording's frames. This video is like it: 30
+    # frames in its first 0.3 s, then one every half second.
+    video = tmp_path / "vfr.mp4"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+                    "testsrc2=size=320x240:rate=50:duration=1", "-vf",
+                    "setpts='if(lt(N,30),N*0.01,0.3+(N-30)*0.5)/TB'",
+                    "-fps_mode", "passthrough", "-video_track_timescale", "10000",
+                    "-pix_fmt", "yuv420p", str(video)], check=True)
+    regions = tmp_path / "regions.json"
+    regions.write_text(json.dumps([{"x": 0, "y": 0, "w": 100, "h": 100, "from": 1, "to": 2}]))
+    out = tmp_path / "out.mp4"
+    blur.blur(str(video), str(regions), str(out))
+    assert frames(out) == frames(video)
+
+
 @needs_ffmpeg
 def test_blurs_the_region_during_its_time_and_nothing_else(tmp_path):
     video = tmp_path / "in.mp4"
