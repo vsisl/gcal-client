@@ -323,6 +323,17 @@ repository, as they belong to that one recording. To find the times, take single
 frames with `blur.py frame`: a recording writes a frame only when the screen changes,
 and ffmpeg's `fps` filter puts such frames at wrong times.
 
+How the regions were checked, and what they first missed: the times of every change come
+from ffmpeg's scene detection on each half of the screen
+(`select='gt(scene,0.004)',showinfo`, to the millisecond), and each boundary is set just
+before its frame (a value rounded to 0.1 s let a frame slip through, and one frame can
+stay on screen for seconds). Then every one of those change frames (229) was taken from
+the blurred video and looked at. The first rounds missed: pages fading in or out (the
+fading page still shows what was blurred on it, also behind the next page), a side panel
+being scrolled (its rows move out of a fixed region), the browser's address-bar history
+while typing, and a list opened by the script (the editor's choice of calendar). The
+final video was 78 regions; it took four rounds.
+
 After verification:
 
 - [ ] Put the verified key into the releases. Google's terms do not let it be written
