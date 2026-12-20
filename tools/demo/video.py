@@ -17,8 +17,8 @@ that the window opens without an account and the sign-in is part of the video:
 
 Every pause waits for Enter in this terminal, so the owner sets the pace: answer
 Google's pages in the browser, show the change in Google Calendar on the web, then
-click the app window's title bar (the app takes keys only while its window is the
-active one) and press Enter here.
+press Enter here and, within 3 seconds, click the top bar of the app's window (the app
+takes keys only while its window is the active one).
 
 What it writes goes to the test account only: an event "AT demo event" that it deletes
 again, and a public holiday calendar that it takes off the list again. With the
@@ -45,8 +45,14 @@ END, BACK = "\uf72b", "\u0008"
 
 
 def pause(what):
-    input(f"\n>>> {what}\n    Then click the app's title bar and press Enter here. ")
-    time.sleep(0.5)
+    # The app takes keys only while its window is the active one, and pressing Enter
+    # here makes this terminal the active one: so the click on the app comes after.
+    input(f"\n>>> {what}\n    Then press Enter here, and within 3 seconds click the top bar of "
+          "the app's window (where its close button is). ")
+    for left in (3, 2, 1):
+        print(f"    {left}…", end=" ", flush=True)
+        time.sleep(1)
+    print()
 
 
 def rows(sql, *args):

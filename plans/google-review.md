@@ -290,8 +290,9 @@ python3 tools/demo/video.py <screenshot folder> <new folder>/gcal-client/cache.d
     <Workspace account> <colleague letters>
 ```
 
-At each pause: do what it asks in the browser, click the app window's title bar (the
-app takes keys only while its window is active), and press Enter in the terminal. The
+At each pause: do what it asks in the browser, press Enter in the terminal, and within
+3 seconds click the top bar of the app's window (the app takes keys only while its
+window is active, and the Enter makes the terminal the active one). The
 screen is recorded with GNOME's recorder (Ctrl+Shift+Alt+R), which writes to
 `~/Videos/Screencasts`. Afterwards stop the app with `pkill -x gcal-uitest`.
 
