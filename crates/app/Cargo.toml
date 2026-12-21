@@ -33,3 +33,7 @@ tokio = { version = "1.54.1", features = ["rt", "macros", "sync", "time"] }
 
 [build-dependencies]
 slint-build = "1.18"
+
+# Already in the build through other crates: folders for the tests of the sign-in key.
+[dev-dependencies]
+tempfile = "3.27.0"

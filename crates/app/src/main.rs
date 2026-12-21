@@ -52,24 +52,34 @@ fn built_in_key() -> Option<ClientConfig> {
     )
 }
 
+/// Both halves or nothing: Google's token exchange for a Desktop client can refuse a
+/// sign-in without the secret, after the user has agreed in the browser, so a build with
+/// the ID alone counts as having no key (and a release then fails its check).
 fn built_in(id: Option<&str>, secret: Option<&str>) -> Option<ClientConfig> {
     // An unset secret in the workflow arrives as an empty value, not as none.
-    let id = id.map(str::trim).filter(|id| !id.is_empty())?;
+    fn given(value: Option<&str>) -> Option<&str> {
+        value.map(str::trim).filter(|value| !value.is_empty())
+    }
     Some(ClientConfig {
-        client_id: id.to_owned(),
-        client_secret: secret
-            .map(str::trim)
-            .filter(|secret| !secret.is_empty())
-            .map(str::to_owned),
+        client_id: given(id)?.to_owned(),
+        client_secret: Some(given(secret)?.to_owned()),
     })
 }
 
 /// A developer's own key in `client.toml` comes first, so that a developer signs in with
-/// their own Google project even with a released AppImage. A file that is there but
-/// broken is an error: falling back to the built-in key would hide it.
+/// their own Google project even with a released AppImage. The built-in key is used only
+/// when there is no such file at all: a broken file, a link to nowhere or a folder that
+/// cannot be read is an error, as falling back would switch Google projects unseen.
 fn choose_key(path: &std::path::Path, built_in: Option<ClientConfig>) -> Result<ClientConfig> {
-    if path.exists() {
-        return ClientConfig::load(path).context("the Google sign-in key in this file is invalid");
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {
+            return ClientConfig::load(path)
+                .context("the Google sign-in key in this file is invalid");
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot look at {}", path.display()));
+        }
     }
     built_in.with_context(|| {
         format!(
@@ -330,42 +340,31 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
 
-    /// A new, empty folder of this test's own.
-    fn folder() -> PathBuf {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "gcal-client-key-test-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     fn key(id: &str) -> ClientConfig {
         ClientConfig {
             client_id: id.into(),
-            client_secret: None,
+            client_secret: Some("s".into()),
         }
     }
 
     #[test]
-    fn built_in_key_needs_an_id_and_ignores_empty_values() {
+    fn built_in_key_needs_both_halves_and_ignores_empty_values() {
         assert!(built_in(None, Some("s")).is_none());
         assert!(built_in(Some(""), Some("s")).is_none());
-        assert!(built_in(Some("  "), None).is_none());
-        let found = built_in(Some("id.apps.googleusercontent.com\n"), Some("")).unwrap();
+        assert!(built_in(Some("  "), Some("s")).is_none());
+        // An ID without its secret: the release check must fail, not pass.
+        assert!(built_in(Some("id"), None).is_none());
+        assert!(built_in(Some("id"), Some("")).is_none());
+        assert!(built_in(Some("id"), Some(" \n")).is_none());
+        let found = built_in(Some("id.apps.googleusercontent.com\n"), Some(" s ")).unwrap();
         assert_eq!(found.client_id, "id.apps.googleusercontent.com");
-        assert!(found.client_secret.is_none());
-        let found = built_in(Some("id"), Some(" s ")).unwrap();
         assert_eq!(found.client_secret.as_deref(), Some("s"));
     }
 
     #[test]
     fn a_developers_file_comes_before_the_built_in_key() {
-        let path = folder().join("client.toml");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.toml");
         std::fs::write(&path, "client_id = \"own\"").unwrap();
         assert_eq!(
             choose_key(&path, Some(key("built"))).unwrap().client_id,
@@ -375,7 +374,8 @@ mod tests {
 
     #[test]
     fn without_a_file_the_built_in_key_is_used_or_the_error_says_where_to_put_one() {
-        let path = folder().join("client.toml");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.toml");
         assert_eq!(
             choose_key(&path, Some(key("built"))).unwrap().client_id,
             "built"
@@ -387,9 +387,36 @@ mod tests {
 
     #[test]
     fn a_broken_file_is_an_error_even_with_a_built_in_key() {
-        let path = folder().join("client.toml");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.toml");
         std::fs::write(&path, "client_id = ").unwrap();
         assert!(choose_key(&path, Some(key("built"))).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_link_to_nowhere_is_an_error_not_a_reason_to_use_the_built_in_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.toml");
+        std::os::unix::fs::symlink(dir.path().join("gone.toml"), &path).unwrap();
+        assert!(choose_key(&path, Some(key("built"))).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_folder_that_cannot_be_read_is_an_error_not_a_reason_to_use_the_built_in_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("gcal-client");
+        std::fs::create_dir(&config).unwrap();
+        std::fs::write(config.join("client.toml"), "client_id = \"own\"").unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = choose_key(&config.join("client.toml"), Some(key("built")));
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Root reads any folder, so there the file is simply found.
+        if let Ok(found) = result {
+            assert_eq!(found.client_id, "own");
+        }
     }
 
     #[test]
