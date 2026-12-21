@@ -29,6 +29,9 @@ export struct AllDayItem {
     first-day: int,
     last-day: int,
     row: int,
+    // Goes on before or after the days shown: that end is cut square.
+    continues-before: bool,
+    continues-after: bool,
     // Whether it can be dragged to other days.
     movable: bool,
     color: color,
@@ -134,6 +137,10 @@ export struct MonthChip {
     row: int,
     // Drawn as a bar in the event's colour rather than as plain text.
     filled: bool,
+    // The bar goes on in the week before or after: that end is cut square and reaches
+    // the edge of the row, as on the web.
+    continues-before: bool,
+    continues-after: bool,
     color: color,
     text-color: color,
 }
@@ -1740,11 +1747,16 @@ export component AppWindow inherits Window {
                             property <length> press-x;
                             property <int> press-generation;
 
-                            x: gutter + (item.first-day + self.drag-days) * day-w + 2px;
+                            property <length> left-gap: item.continues-before ? 0px : 2px;
+                            property <length> right-gap: item.continues-after ? 0px : 6px;
+                            x: gutter + (item.first-day + self.drag-days) * day-w + self.left-gap;
                             y: head-h + 2px + item.row * bar-h;
-                            width: (item.last-day - item.first-day + 1) * day-w - 8px;
+                            width: (item.last-day - item.first-day + 1) * day-w - self.left-gap - self.right-gap;
                             height: bar-h - 2px;
-                            border-radius: 4px;
+                            border-top-left-radius: item.continues-before ? 0px : 4px;
+                            border-bottom-left-radius: item.continues-before ? 0px : 4px;
+                            border-top-right-radius: item.continues-after ? 0px : 4px;
+                            border-bottom-right-radius: item.continues-after ? 0px : 4px;
                             background: item.color;
                             opacity: self.dragging ? 0.7 : 1;
                             clip: true;
@@ -2179,11 +2191,16 @@ export component AppWindow inherits Window {
                         for chip in root.month-chips: Rectangle {
                             property <string> shown-title: chip.title == "" ? @tr("(No title)") : chip.title;
 
-                            x: chip.first-day * month-col-w + 2px;
+                            property <length> left-gap: chip.continues-before ? 0px : 2px;
+                            property <length> right-gap: chip.continues-after ? 0px : 4px;
+                            x: chip.first-day * month-col-w + self.left-gap;
                             y: month-names-h + chip.week * month-row-h + month-number-h + chip.row * bar-h;
-                            width: (chip.last-day - chip.first-day + 1) * month-col-w - 6px;
+                            width: (chip.last-day - chip.first-day + 1) * month-col-w - self.left-gap - self.right-gap;
                             height: bar-h - 2px;
-                            border-radius: 4px;
+                            border-top-left-radius: chip.continues-before ? 0px : 4px;
+                            border-bottom-left-radius: chip.continues-before ? 0px : 4px;
+                            border-top-right-radius: chip.continues-after ? 0px : 4px;
+                            border-bottom-right-radius: chip.continues-after ? 0px : 4px;
                             background: chip.filled ? chip.color : chip-touch.has-hover ? Theme.hover : transparent;
                             clip: true;
                             accessible-role: list-item;

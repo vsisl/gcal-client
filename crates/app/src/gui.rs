@@ -1645,6 +1645,8 @@ impl View {
                         first_day: bar.first_day,
                         last_day: bar.last_day,
                         row: bar.row,
+                        continues_before: bar.continues_before,
+                        continues_after: bar.continues_after,
                         movable: movable(bar.index),
                         color,
                         text_color: text_color_on(color),
@@ -1731,6 +1733,8 @@ impl View {
                         last_day: chip.last_day,
                         row: chip.row,
                         filled: !chip.within_day,
+                        continues_before: chip.continues_before,
+                        continues_after: chip.continues_after,
                         color,
                         text_color: text_color_on(color),
                     }
