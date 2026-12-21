@@ -62,7 +62,7 @@ jobs:
       # the arm64 build had: keep it as it is.
       UPDATE_INFORMATION: gh-releases-zsync|vsisl|gcal-client|latest|gcal-client-*-${{ matrix.arch }}.AppImage.zsync
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           # The icon that goes into the AppImage is kept with Git LFS.
@@ -132,7 +132,7 @@ jobs:
             grep -Fx "sign-in key: built in" version.txt
           fi
       - name: Keep the AppImage with this run
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gcal-client-appimage-${{ matrix.arch }}
           path: dist/*
@@ -148,7 +148,7 @@ jobs:
       contents: write
     steps:
       # Both processors' AppImages and .zsync files, into one folder.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: gcal-client-appimage-*
           merge-multiple: true
