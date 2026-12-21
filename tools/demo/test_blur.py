@@ -15,17 +15,23 @@ needs_ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg
 
 
 def test_regions_are_checked():
-    good = [{"x": 1, "y": 2, "w": 30, "h": 40, "from": 0.5, "to": 2}]
-    assert blur.regions_from(good) == [(1, 2, 30, 40, 0.5, 2.0)]
-    for bad in ([], [{"x": 1}], [{**good[0], "w": 0}], [{**good[0], "to": 0.5}], [{**good[0], "x": -1}]):
+    good = [{"x": 2, "y": 2, "w": 30, "h": 40, "from": 0.5, "to": 2}]
+    assert blur.regions_from(good, 320, 240) == [(2, 2, 30, 40, 0.5, 2.0)]
+    bad = [[], [{"x": 1}], [{**good[0], "w": 0}], [{**good[0], "to": 0.5}],
+           [{**good[0], "x": -1}], [{**good[0], "from": "nan"}], [{**good[0], "to": "inf"}],
+           [{**good[0], "x": 320}], [{**good[0], "y": 240}], [{**good[0], "h": 2}]]
+    for regions in bad:
         with pytest.raises(ValueError):
-            blur.regions_from(bad)
+            blur.regions_from(regions, 320, 240)
 
 
-def test_small_regions_get_a_radius_ffmpeg_accepts():
-    # boxblur refuses a radius above half the shorter side.
-    graph = blur.filter_graph([(0, 0, 9, 100, 0, 1)])
-    assert "boxblur=4:2" in graph
+def test_rectangles_are_widened_to_even_pixels_and_cut_to_the_picture():
+    # ffmpeg cuts a 4:2:0 picture at even pixels: (1, 1, 99, 99) would lose its last row
+    # and column. Widened, the rectangle covers at least what was asked for.
+    assert blur.regions_from([{"x": 1, "y": 1, "w": 99, "h": 99, "from": 0, "to": 1}], 320, 240) \
+        == [(0, 0, 100, 100, 0.0, 1.0)]
+    assert blur.regions_from([{"x": 300, "y": 230, "w": 50, "h": 50, "from": 0, "to": 1}], 320, 240) \
+        == [(300, 230, 20, 10, 0.0, 1.0)]
 
 
 def test_each_region_is_laid_back_during_its_time_only():
@@ -50,23 +56,62 @@ def frames(path):
                               capture_output=True, text=True, check=True).stdout.strip())
 
 
-@needs_ffmpeg
-def test_keeps_every_frame_of_a_recording_with_a_variable_frame_rate(tmp_path):
-    # GNOME's recorder writes a frame only when the screen changes, in bursts, with a time
-    # base of 1/10000 s. A first version let ffmpeg turn that into a fixed rate (the
-    # average one) and lost a third of a recording's frames. This video is like it: 30
-    # frames in its first 0.3 s, then one every half second.
-    video = tmp_path / "vfr.mp4"
+def times(path):
+    return subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries",
+                           "frame=pts_time", "-of", "csv=p=0", str(path)],
+                          capture_output=True, text=True, check=True).stdout.split()
+
+
+def recording(path):
+    """A video like a GNOME screen recording: a frame only on a change, in bursts, at
+    times that are no multiple of a frame rate, with a time base of 1/10000 s. Here 30
+    frames 13.7 ms apart, then one every 307.1 ms; the picture moves on every frame."""
     subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
                     "testsrc2=size=320x240:rate=50:duration=1", "-vf",
-                    "setpts='if(lt(N,30),N*0.01,0.3+(N-30)*0.5)/TB'",
-                    "-fps_mode", "passthrough", "-video_track_timescale", "10000",
-                    "-pix_fmt", "yuv420p", str(video)], check=True)
+                    "settb=1/10000,setpts='if(lt(N,30),N*0.0137,0.5+(N-30)*0.3071)/TB'",
+                    "-fps_mode", "passthrough", "-enc_time_base", "filter",
+                    "-video_track_timescale", "10000", "-pix_fmt", "yuv420p", str(path)], check=True)
+
+
+@needs_ffmpeg
+def test_keeps_every_frame_at_its_own_time(tmp_path):
+    # A first version let ffmpeg turn a recording into a fixed rate (the average one) and
+    # lost a third of its frames; the next kept them but moved them by up to 40 ms.
+    video = tmp_path / "vfr.mp4"
+    recording(video)
     regions = tmp_path / "regions.json"
     regions.write_text(json.dumps([{"x": 0, "y": 0, "w": 100, "h": 100, "from": 1, "to": 2}]))
     out = tmp_path / "out.mp4"
     blur.blur(str(video), str(regions), str(out))
-    assert frames(out) == frames(video)
+    assert len(times(video)) == 50
+    assert times(out) == times(video)
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("w, h", [(4, 4), (9, 100), (50, 50), (2000, 2000)])
+def test_ffmpeg_accepts_the_blur_of_any_rectangle(tmp_path, w, h):
+    # The brightness and the colours have different limits on the radius: a 50×50
+    # rectangle once failed on the colours, a 9-pixel-wide one on the brightness.
+    video = tmp_path / "in.mp4"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+                    "testsrc2=size=320x240:rate=10:duration=0.3", "-pix_fmt", "yuv420p",
+                    str(video)], check=True)
+    regions = tmp_path / "regions.json"
+    regions.write_text(json.dumps([{"x": 1, "y": 1, "w": w, "h": h, "from": 0, "to": 1}]))
+    blur.blur(str(video), str(regions), str(tmp_path / "out.mp4"))
+
+
+@needs_ffmpeg
+def test_a_still_is_the_frame_on_screen_at_that_time(tmp_path):
+    video = tmp_path / "vfr.mp4"
+    recording(video)
+    # At 0.6 s the frame of 0.5 s is on screen; the next one comes at 0.8071 s.
+    on_screen, next_one, asked = (tmp_path / f"{n}.png" for n in ("on", "next", "asked"))
+    blur.frame(str(video), 0.5, str(on_screen))
+    blur.frame(str(video), 0.81, str(next_one))
+    blur.frame(str(video), 0.6, str(asked))
+    assert asked.read_bytes() == on_screen.read_bytes()
+    assert asked.read_bytes() != next_one.read_bytes()
 
 
 @needs_ffmpeg
