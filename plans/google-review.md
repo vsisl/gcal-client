@@ -62,9 +62,10 @@ does not go on.
    as the step in progress. If a "Publish branding" button appears after Google's
    check, press it within seven days (Google's instructions), or the values stay a
    draft.
-4. Reply to Google's e-mail with the text in "The answer to the hosting finding".
-5. Merge this repository's pull request, then switch GitHub Pages off
-   (`gh api -X DELETE repos/vsisl/gcal-client/pages`).
+4. ~~Reply to Google's e-mail with the text in "The answer to the hosting finding".~~
+   Sent by the owner on 2026-12-20.
+5. ~~Merge this repository's pull request~~ (PR 30, merged 2026-12-20), then switch
+   GitHub Pages off (`gh api -X DELETE repos/vsisl/gcal-client/pages`): still open.
 
 ## Where it stood (2026-11-30)
 
@@ -190,7 +191,10 @@ Done in the repository:
       they were `docs/` here, served by GitHub Pages; Google refused that host.
 - [x] The app shows what each permission is for (Settings → Permissions…), and works
       without the optional ones.
-- [x] An icon of the app's own, without anything of Google's.
+- [x] An icon of the app's own, without anything of Google's. It was also the logo on
+      the consent page until Google found that it "does not uniquely identify your
+      brand" (2026-12-19); since 2026-12-21 Branding has no logo (see "Where it
+      stands"). The app keeps it as its icon.
 
 For the owner:
 
@@ -314,8 +318,9 @@ screen is recorded with GNOME's recorder (Ctrl+Shift+Alt+R), which writes to
 Blurring (`tools/demo/blur.py`, ffmpeg only, nothing leaves the computer):
 
 ```sh
-# A still at a given second, to measure the rectangles on (video pixels):
-python3 tools/demo/blur.py frame <recording> 95 frame-95.png
+# A still at a given second, to measure the rectangles on (video pixels). Stills,
+# screenshots and recordings show real data: keep them outside the repository.
+python3 tools/demo/blur.py frame <recording> 95 <scratch folder>/frame-95.png
 # The rectangles with their times, in regions.json:
 #   [{"x": 0, "y": 120, "w": 420, "h": 700, "from": 90, "to": 140}, ...]
 python3 tools/demo/blur.py blur <recording> regions.json <blurred video>
@@ -348,6 +353,15 @@ fading page still shows what was blurred on it, also behind the next page), a si
 being scrolled (its rows move out of a fixed region), the browser's address-bar history
 while typing, and a list opened by the script (the editor's choice of calendar). The
 final video was 78 regions; it took four rounds.
+
+The limit of that check (Codex, PR 32): scene detection does not see every change. A
+small one, such as one line of text appearing on a large still half of the screen,
+stays below the threshold, so the 229 frames do not prove that every change was
+looked at. The last step is therefore to watch the whole blurred video, slowly where
+names or addresses come up, before it is uploaded. Also, until PR 32, `blur.py` moved
+frames by up to 40 ms in the output (the delivered video by up to 36 ms): only a jitter,
+as the blur decides by the input's times, and the check looked at the output's own
+frames.
 
 After verification:
 
