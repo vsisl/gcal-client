@@ -23,9 +23,12 @@ Made by the owner; do not reopen them without being asked.
 - New events go to the calendar used last. A feature Google offers no API for is handed
   to the browser.
 - The app talks to Google only: no telemetry, crash reports or update checks.
-- The Google sign-in key is never in the repository (Google's terms forbid it); each
-  developer has one in `~/.config/gcal-client/client.toml`. Google's review of the app
-  is part of M8.
+- The Google sign-in key is never in the repository (Google's terms forbid it). Google
+  verified the project on 2026-12-21. Releases carry a key of their own (a second
+  Desktop client of that project), built in at compile time from the repository's
+  GitHub secrets `GCAL_CLIENT_ID` and `GCAL_CLIENT_SECRET` (`built_in_key` in
+  `crates/app/src/main.rs`). Each developer has their own key in
+  `~/.config/gcal-client/client.toml`, which takes precedence over a built-in one.
 - The homepage (https://www.vaclavsisl.cz/projects/gcal-client) and the privacy policy
   (…/privacy) are on the owner's own domain, as Google's review requires, and are kept
   in the owner's website repository (`VS-des-website`), not here. A change of what the
@@ -80,16 +83,17 @@ requests.
 
 **Releases**
 - A release is a tag `v<version>` on `main`, with the same version in `Cargo.toml`
-  (`[workspace.package]`). The release workflow builds the AppImage, checks that it
-  starts, and attaches it and its `.zsync` file to a GitHub release. Only the owner
-  tags.
-- The AppImage is also built for every change that reaches `main` (kept with the run,
+  (`[workspace.package]`). The release workflow builds an AppImage for x86_64 and one
+  for aarch64 (each on a runner of its own processor), checks that each starts and, on
+  a tag, that it has the sign-in key built in, and attaches them and their `.zsync`
+  files to a GitHub release. Only the owner tags.
+- The AppImages are also built for every change that reaches `main` (kept with the run,
   not published), not for pull requests: it takes a quarter of an hour. A pull request
   that changes `packaging/` or the release workflow gets a build started by hand on
   its branch (Actions → Release → Run workflow) before it is merged.
-- The file name `gcal-client-<version>-x86_64.AppImage` and the update information in
-  the workflow belong together: Gear Lever finds new versions by them. Change neither
-  without the other.
+- The file names `gcal-client-<version>-<arch>.AppImage` and the update information in
+  the workflow belong together, per processor: Gear Lever finds new versions by them.
+  Change neither without the other.
 
 **Reporting**
 - Say plainly what was tested and how, and what was not. "Compiles" is not "works".
@@ -185,7 +189,9 @@ elements scrolled out of view are not found. Look at the screenshots: a check th
 passes for the wrong reason is worse than none.
 
 To look at the window without a sign-in key, also point `XDG_CONFIG_HOME` at an empty
-folder: nothing can then be sent to Google, and every change fails with a dialog. The
+folder: nothing can then be sent to Google, and every change fails with a dialog. This
+holds for local builds only, which have no key built in (`--version` says so); a
+released AppImage has one. The
 keyring is still the real one, whatever the folders: removing an account in a test app
 (or `logout`) deletes the owner's real sign-in. Never do that in a test.
 

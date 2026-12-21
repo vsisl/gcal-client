@@ -11,6 +11,17 @@ time, and it has the last word.
 
 ## Where it stands (2026-12-21)
 
+**Verified on 2026-12-21.** Google's e-mail: "We've approved your OAuth App Verification
+request for project 69637196069 (gcal-client-dev)" for `calendar`, `contacts.readonly`,
+`contacts.other.readonly` and `directory.readonly` (`userinfo.profile` is not
+sensitive and was not reviewed). Google's reminders: a new scope, or any change of the
+consent screen (also a logo), needs a new verification; keep the project's owners and
+editors up to date, as Google writes to them. GitHub Pages is switched off.
+
+What is left is in "After verification" below.
+
+The history of the review follows.
+
 **Done 2026-12-21:** the second video (recorded 2026-12-20 with the owner's personal
 account, a one-time exception, and the real Workspace account; blurred with
 `tools/demo/blur.py`; the full `calendar` scope is kept) is on YouTube, unlisted, and its
@@ -65,7 +76,7 @@ does not go on.
 4. ~~Reply to Google's e-mail with the text in "The answer to the hosting finding".~~
    Sent by the owner on 2026-12-20.
 5. ~~Merge this repository's pull request~~ (PR 30, merged 2026-12-20), then switch
-   GitHub Pages off (`gh api -X DELETE repos/vsisl/gcal-client/pages`): still open.
+   GitHub Pages off (`gh api -X DELETE repos/vsisl/gcal-client/pages`): done 2026-12-21.
 
 ## Where it stood (2026-11-30)
 
@@ -365,11 +376,20 @@ frames.
 
 After verification:
 
-- [ ] Put the verified key into the releases. Google's terms do not let it be written
-      into the public source, so the release workflow is to take it from the
-      repository's secrets and build it into the AppImage; a key in
-      `~/.config/gcal-client/client.toml` keeps taking precedence, for developers.
-      (Not built yet.)
-- [ ] Take the "own key" section out of the README's installation steps.
+- [x] Put the verified key into the releases (branch `first-release`). Google's terms
+      do not let it be written into the public source, so the release workflow takes
+      it from the repository's GitHub secrets `GCAL_CLIENT_ID` and
+      `GCAL_CLIENT_SECRET` and builds it into the AppImage; a tag fails without it. A
+      key in `~/.config/gcal-client/client.toml` keeps taking precedence, for
+      developers. The key is a second Desktop client of `gcal-client-dev`, made for
+      releases only (owner's decision 2026-12-21), so that the development key can be
+      replaced without touching the releases and the other way round.
+- [x] Take the "own key" section out of the README's installation steps (it is now
+      under "Building from source").
+- [ ] The owner makes the release client in the Cloud Console (Clients → Create client
+      → Desktop app) and stores it in the two GitHub secrets; checks that the project's
+      publishing status (Audience) is "In production".
+- [ ] A build by hand of the branch (Actions → Release → Run workflow), tried with
+      `client.toml` moved away: the consent page shows no "unverified app" warning.
 - [ ] The first release (`v0.1.0`), decided by the owner on 2026-11-30 to wait for the
       verification. Until then the README's link to the latest release finds none.
