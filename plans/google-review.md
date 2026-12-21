@@ -389,7 +389,14 @@ After verification:
 - [ ] The owner makes the release client in the Cloud Console (Clients → Create client
       → Desktop app) and stores it in the two GitHub secrets; checks that the project's
       publishing status (Audience) is "In production".
-- [ ] A build by hand of the branch (Actions → Release → Run workflow), tried with
-      `client.toml` moved away: the consent page shows no "unverified app" warning.
+- [x] A build by hand of the branch (Actions → Release → Run workflow, 2026-12-21):
+      both AppImages report `sign-in key: built in`.
+- [ ] The AppImage tried: the consent page shows no "unverified app" warning. Without
+      touching `client.toml`: `XDG_CONFIG_HOME` and `XDG_DATA_HOME` on new, empty
+      folders, so the built-in key is used and the real cache stays out. Sign in with
+      the second test account only, which no other app on the computer uses: the
+      keyring keeps one sign-in per address, whatever the app's key, so signing in with
+      an address the owner's own app uses would replace its sign-in with one of the
+      release key, which the development key cannot use. Never press "Remove account".
 - [ ] The first release (`v0.1.0`), decided by the owner on 2026-11-30 to wait for the
       verification. Until then the README's link to the latest release finds none.

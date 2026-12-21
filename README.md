@@ -64,11 +64,11 @@ Homepage: <https://www.vaclavsisl.cz/projects/gcal-client>.
    `gcal-client-<version>-aarch64.AppImage` for arm64 (`uname -m` tells which).
 2. Either open it with [Gear Lever](https://flathub.org/apps/it.mijorus.gearlever), which
    adds it to your applications and **keeps it up to date** (it finds new releases by
-   itself), or make it executable and start it:
+   itself), or make it executable and start it (with the name of the file you downloaded):
 
    ```sh
-   chmod +x gcal-client-*.AppImage
-   ./gcal-client-*.AppImage
+   chmod +x gcal-client-0.1.0-x86_64.AppImage
+   ./gcal-client-0.1.0-x86_64.AppImage
    ```
 
 It needs a 64-bit Linux desktop (Wayland or X11) with a keyring such as GNOME Keyring or
@@ -126,7 +126,7 @@ shows what it fetched last and lets you change nothing until the connection is b
 
 | What | Where |
 |---|---|
-| Your own sign-in key, only for a build from source | `~/.config/gcal-client/client.toml` |
+| Your own sign-in key, if you made one (needed by a build from source; a released AppImage uses it in place of its own) | `~/.config/gcal-client/client.toml` |
 | The accounts' sign-ins | The system keyring (GNOME Keyring, KWallet, ...), never a plain file |
 | A copy of your calendars, and the app's settings | `~/.local/share/gcal-client/cache.db` |
 
