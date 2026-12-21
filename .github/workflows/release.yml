@@ -1,9 +1,9 @@
 name: Release
 
-# A tag "v<version>" publishes that version: the AppImage and its .zsync file are
-# attached to a GitHub release. Every change that reaches main builds the same AppImage
-# and keeps it with the run, without publishing anything, so that a broken release is
-# found before the tag.
+# A tag "v<version>" publishes that version: the AppImages for x86_64 and aarch64 and
+# their .zsync files are attached to a GitHub release. Every change that reaches main
+# builds the same AppImages and keeps them with the run, without publishing anything, so
+# that a broken release is found before the tag.
 #
 # Pull requests do not build it: the build takes about a quarter of an hour, and a pull
 # request is pushed to many times. To try a branch's AppImage before it is merged, as a
@@ -28,23 +28,38 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # Where published versions are found, written into each AppImage: the newest GitHub
-  # release of this repository. Gear Lever and other AppImage updaters read it.
-  UPDATE_INFORMATION: gh-releases-zsync|vsisl|gcal-client|latest|gcal-client-*-x86_64.AppImage.zsync
   # The tool that packs the AppImage: a fixed version, checked against its checksum
-  # before it is run. To move to a newer one, change both.
+  # (one per processor, below) before it is run. To move to a newer one, change both.
   APPIMAGETOOL_VERSION: 1.9.0
-  APPIMAGETOOL_SHA256: 46fdd785094c7f6e545b61afcfb0f3d98d8eab243f644b4b17698c01d06083d1
   # The part of the AppImage that runs first on a user's computer. appimagetool
   # would otherwise fetch the newest one at build time, unchecked.
   APPIMAGE_RUNTIME_VERSION: "20251108"
-  APPIMAGE_RUNTIME_SHA256: 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
 
 jobs:
   appimage:
-    # The oldest image there is: the binary runs on this distribution's C library
-    # and every newer one.
-    runs-on: ubuntu-22.04
+    # One AppImage per processor, each built natively. The oldest images there are:
+    # the binary runs on this distribution's C library and every newer one.
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+            appimagetool_sha256: 46fdd785094c7f6e545b61afcfb0f3d98d8eab243f644b4b17698c01d06083d1
+            runtime_sha256: 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+            appimagetool_sha256: 04f45ea45b5aa07bb2b071aed9dbf7a5185d3953b11b47358c1311f11ea94a96
+            runtime_sha256: 00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444
+    runs-on: ${{ matrix.runner }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      APPIMAGETOOL_SHA256: ${{ matrix.appimagetool_sha256 }}
+      APPIMAGE_RUNTIME_SHA256: ${{ matrix.runtime_sha256 }}
+      # Where published versions are found, written into each AppImage: the newest
+      # GitHub release of this repository, the file for the same processor. Gear Lever
+      # and other AppImage updaters read it. The x86_64 line is the one releases before
+      # the arm64 build had: keep it as it is.
+      UPDATE_INFORMATION: gh-releases-zsync|vsisl|gcal-client|latest|gcal-client-*-${{ matrix.arch }}.AppImage.zsync
     steps:
       - uses: actions/checkout@v4
         with:
@@ -65,10 +80,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config libfontconfig-dev libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev libdbus-1-dev zsync desktop-file-utils
-          curl -fsSL -o appimagetool "https://github.com/AppImage/appimagetool/releases/download/$APPIMAGETOOL_VERSION/appimagetool-x86_64.AppImage"
+          curl -fsSL -o appimagetool "https://github.com/AppImage/appimagetool/releases/download/$APPIMAGETOOL_VERSION/appimagetool-$ARCH.AppImage"
           echo "$APPIMAGETOOL_SHA256  appimagetool" | sha256sum --check
           chmod +x appimagetool
-          curl -fsSL -o appimage-runtime "https://github.com/AppImage/type2-runtime/releases/download/$APPIMAGE_RUNTIME_VERSION/runtime-x86_64"
+          curl -fsSL -o appimage-runtime "https://github.com/AppImage/type2-runtime/releases/download/$APPIMAGE_RUNTIME_VERSION/runtime-$ARCH"
           echo "$APPIMAGE_RUNTIME_SHA256  appimage-runtime" | sha256sum --check
           echo "APPIMAGE_RUNTIME=$PWD/appimage-runtime" >> "$GITHUB_ENV"
           # The runner has no FUSE to mount an AppImage with: the tool unpacks itself.
@@ -80,7 +95,15 @@ jobs:
       - name: Install the Rust toolchain
         run: rustup show
       - run: cargo test --workspace
-      - run: cargo build --release -p gcal-client
+      - name: Build
+        env:
+          # The verified project's sign-in key for releases, built into the binary
+          # (crates/app/src/main.rs, built_in_key). Set by the owner under Settings →
+          # Secrets and variables → Actions; never in the repository. Given to this one
+          # step only. A user's own client.toml still takes precedence.
+          GCAL_CLIENT_ID: ${{ secrets.GCAL_CLIENT_ID }}
+          GCAL_CLIENT_SECRET: ${{ secrets.GCAL_CLIENT_SECRET }}
+        run: cargo build --release -p gcal-client
       - name: Pack the AppImage
         env:
           # Through the environment, not pasted into the script: it comes from a file
@@ -92,12 +115,18 @@ jobs:
           ls -l dist
           # It must start, and be the version it is named after.
           chmod +x dist/*.AppImage
-          dist/*.AppImage --appimage-extract-and-run --version | grep -F "gcal-client $VERSION"
-          test -f "dist/gcal-client-$VERSION-x86_64.AppImage.zsync"
+          dist/*.AppImage --appimage-extract-and-run --version | tee version.txt
+          grep -Fx "gcal-client $VERSION" version.txt
+          test -f "dist/gcal-client-$VERSION-$ARCH.AppImage.zsync"
+          # A release without the key would make every user create a Google project of
+          # their own: a tag fails here instead. Other runs only show which it is.
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            grep -Fx "sign-in key: built in" version.txt
+          fi
       - name: Keep the AppImage with this run
         uses: actions/upload-artifact@v4
         with:
-          name: gcal-client-appimage
+          name: gcal-client-appimage-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
 
@@ -110,9 +139,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Both processors' AppImages and .zsync files, into one folder.
       - uses: actions/download-artifact@v4
         with:
-          name: gcal-client-appimage
+          pattern: gcal-client-appimage-*
+          merge-multiple: true
           path: dist
       - name: Publish the release
         env:
