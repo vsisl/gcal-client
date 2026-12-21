@@ -111,7 +111,7 @@ requests.
 | `tools/e2e` | End-to-end scripts that drive the window against a test account |
 | `packaging` | The icon, the launcher's entry, the AppStream metadata, and the script that packs the AppImage |
 | `screenshots` | The README's pictures, taken by `tools/demo` |
-| `tools/demo` | Made-up data (two accounts, no real ones) and the script that takes the README's screenshots from it |
+| `tools/demo` | Made-up data (two accounts, no real ones) and the script that takes the README's screenshots from it; the script that drives the demo video for Google's review, and the one that blurs it |
 | `plans` | Design and per-milestone plans, and the owner's checklist for Google's review (kept off the website) |
 | `spikes` | Throwaway experiments from M0; not part of the workspace's product |
 

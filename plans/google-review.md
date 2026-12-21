@@ -9,9 +9,30 @@ This file is the owner's checklist. What is written here about Google's rules co
 Google's pages as read in November 2026; the Cloud Console says what is asked for at the
 time, and it has the last word.
 
-## Where it stands (2026-12-19)
+## Where it stands (2026-12-21)
 
-**Google's answer, December 2026:** the homepage and privacy policy "should not be
+**Done 2026-12-21:** the second video (recorded 2026-12-20 with the owner's personal
+account, a one-time exception, and the real Workspace account; blurred with
+`tools/demo/blur.py`; the full `calendar` scope is kept) is on YouTube, unlisted, and its
+link replaced the first video's on Data Access (the Console asked to confirm that this
+updates the request). The link itself is kept out of this public file.
+
+**Google's finding on Branding** (Verification Center, reviewed 2026-12-19): "Your logo
+does not uniquely identify your brand and identity". The logo was the app's icon (a
+calendar sheet with coloured bars). Removed from Branding on 2026-12-21 (confirmed): the
+consent page shows the app's name only, and no logo has to be approved. The app and
+the AppImage keep their icon. A logo of the app's own can be added later; it then needs
+Google's approval.
+
+The other steps in the Verification Center on 2026-12-21: homepage requirements
+complete; privacy policy, app functionality, data access and minimum scopes in
+progress.
+
+**Next:** the owner replies on the e-mail thread with one text that covers the logo,
+the hosting, the new video and the checklist (drafted from "The answer to Google" and
+"The answer to the hosting finding" below).
+
+**Google's answer of 2026-12-01:** the homepage and privacy policy "should not be
 hosted on a third-party hosting platform where you can't verify that you own your
 subdomain" (`vsisl.github.io`). Update them in the Cloud Console to URLs on a verified
 domain that the owner owns, then **reply to that e-mail** to confirm, or the review
@@ -41,9 +62,10 @@ does not go on.
    as the step in progress. If a "Publish branding" button appears after Google's
    check, press it within seven days (Google's instructions), or the values stay a
    draft.
-4. Reply to Google's e-mail with the text in "The answer to the hosting finding".
-5. Merge this repository's pull request, then switch GitHub Pages off
-   (`gh api -X DELETE repos/vsisl/gcal-client/pages`).
+4. ~~Reply to Google's e-mail with the text in "The answer to the hosting finding".~~
+   Sent by the owner on 2026-12-20.
+5. ~~Merge this repository's pull request~~ (PR 30, merged 2026-12-20), then switch
+   GitHub Pages off (`gh api -X DELETE repos/vsisl/gcal-client/pages`): still open.
 
 ## Where it stood (2026-11-30)
 
@@ -144,7 +166,7 @@ To be sent once steps 1–4 above are done, as a reply to the e-mail of 2026-11-
 ## The answer to the hosting finding
 
 To be sent once steps 1–3 of "Where it stands" are done, as a reply to Google's e-mail
-of December 2026:
+of 2026-12-01 (sent by the owner on 2026-12-20):
 
 > Hello,
 >
@@ -169,7 +191,10 @@ Done in the repository:
       they were `docs/` here, served by GitHub Pages; Google refused that host.
 - [x] The app shows what each permission is for (Settings → Permissions…), and works
       without the optional ones.
-- [x] An icon of the app's own, without anything of Google's.
+- [x] An icon of the app's own, without anything of Google's. It was also the logo on
+      the consent page until Google found that it "does not uniquely identify your
+      brand" (2026-12-19); since 2026-12-21 Branding has no logo (see "Where it
+      stands"). The app keeps it as its icon.
 
 For the owner:
 
@@ -271,6 +296,72 @@ Before recording:
 - The keyring is the real one: the Workspace account's sign-in made by the test app
   replaces the one of the owner's own app. Never press "Remove account" in the test
   app: it deletes that sign-in.
+- The test account needs a saved contact and an "other contact" (someone it has
+  e-mailed), each with letters that bring up only that person, and a profile picture.
+
+Recording (`tools/demo/video.py` drives the app; it pauses for Enter at each step):
+
+```sh
+# The test build (AGENTS.md, "Driving the window"), on a NEW, EMPTY data folder:
+SLINT_MCP_PORT=8766 XDG_DATA_HOME=<new folder> <scratch folder>/gcal-uitest &
+python3 tools/demo/video.py <screenshot folder> <new folder>/gcal-client/cache.db \
+    <test account> <contact letters> <other-contact letters> \
+    <Workspace account> <colleague letters>
+```
+
+At each pause: do what it asks in the browser, press Enter in the terminal, and within
+3 seconds click the top bar of the app's window (the app takes keys only while its
+window is active, and the Enter makes the terminal the active one). The
+screen is recorded with GNOME's recorder (Ctrl+Shift+Alt+R), which writes to
+`~/Videos/Screencasts`. Afterwards stop the app with `pkill -x gcal-uitest`.
+
+Blurring (`tools/demo/blur.py`, ffmpeg only, nothing leaves the computer):
+
+```sh
+# A still at a given second, to measure the rectangles on (video pixels). Stills,
+# screenshots and recordings show real data: keep them outside the repository.
+python3 tools/demo/blur.py frame <recording> 95 <scratch folder>/frame-95.png
+# The rectangles with their times, in regions.json:
+#   [{"x": 0, "y": 120, "w": 420, "h": 700, "from": 90, "to": 140}, ...]
+python3 tools/demo/blur.py blur <recording> regions.json <blurred video>
+```
+
+What to blur: from the Workspace account's sign-in on, its calendars and events in
+the side panel and the grid, and every colleague's name and address in the
+suggestions. Check the blurred video where each region starts and ends, then upload it
+to YouTube as unlisted. Its test: `uvx pytest tools/demo/test_blur.py`.
+
+The take of 2026-12-20 (the owner's personal account in place of the test account, a
+one-time exception, and the Workspace account) also needed, besides the calendars and
+events of both accounts in the app and on the web: the browser's new-tab shortcuts, the
+other accounts on "Choose an account", the password manager's list of saved logins
+under the password field, a refused security code, and the phone models on the 2-step
+page. What must stay readable: "AT demo event" (the web's evening rows and its details
+card), the dialogs, the consent pages, the permissions page and the accounts' own
+addresses. The regions (78 in the end, with their times) were made by a small script outside the
+repository, as they belong to that one recording. To find the times, take single
+frames with `blur.py frame`: a recording writes a frame only when the screen changes,
+and ffmpeg's `fps` filter puts such frames at wrong times.
+
+How the regions were checked, and what they first missed: the times of every change come
+from ffmpeg's scene detection on each half of the screen
+(`select='gt(scene,0.004)',showinfo`, to the millisecond), and each boundary is set just
+before its frame (a value rounded to 0.1 s let a frame slip through, and one frame can
+stay on screen for seconds). Then every one of those change frames (229) was taken from
+the blurred video and looked at. The first rounds missed: pages fading in or out (the
+fading page still shows what was blurred on it, also behind the next page), a side panel
+being scrolled (its rows move out of a fixed region), the browser's address-bar history
+while typing, and a list opened by the script (the editor's choice of calendar). The
+final video was 78 regions; it took four rounds.
+
+The limit of that check (Codex, PR 32): scene detection does not see every change. A
+small one, such as one line of text appearing on a large still half of the screen,
+stays below the threshold, so the 229 frames do not prove that every change was
+looked at. The last step is therefore to watch the whole blurred video, slowly where
+names or addresses come up, before it is uploaded. Also, until PR 32, `blur.py` moved
+frames by up to 40 ms in the output (the delivered video by up to 36 ms): only a jitter,
+as the blur decides by the input's times, and the check looked at the output's own
+frames.
 
 After verification:
 
