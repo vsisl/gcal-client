@@ -9,13 +9,28 @@ This file is the owner's checklist. What is written here about Google's rules co
 Google's pages as read in November 2026; the Cloud Console says what is asked for at the
 time, and it has the last word.
 
-## Where it stands (2026-12-20)
+## Where it stands (2026-12-21)
 
-**Still open: the answer to the checklist of 2026-11-21** (section "Where it stood"
-below): the second video (decided 2026-12-20: with the owner's real Workspace account,
-blurred afterwards; the full `calendar` scope is kept), then the request updated with
-its link, then the reply in "The answer to Google". The scripts for it are
-`tools/demo/video.py` and `tools/demo/blur.py` ("The second video").
+**Done 2026-12-21:** the second video (recorded 2026-12-20 with the owner's personal
+account, a one-time exception, and the real Workspace account; blurred with
+`tools/demo/blur.py`; the full `calendar` scope is kept) is on YouTube, unlisted, and its
+link replaced the first video's on Data Access (the Console asked to confirm that this
+updates the request). The link itself is kept out of this public file.
+
+**Google's finding on Branding** (Verification Center, reviewed 2026-12-19): "Your logo
+does not uniquely identify your brand and identity". The logo was the app's icon (a
+calendar sheet with coloured bars). Removed from Branding on 2026-12-21 (confirmed): the
+consent page shows the app's name only, and no logo has to be approved. The app and
+the AppImage keep their icon. A logo of the app's own can be added later; it then needs
+Google's approval.
+
+The other steps in the Verification Center on 2026-12-21: homepage requirements
+complete; privacy policy, app functionality, data access and minimum scopes in
+progress.
+
+**Next:** the owner replies on the e-mail thread with one text that covers the logo,
+the hosting, the new video and the checklist (drafted from "The answer to Google" and
+"The answer to the hosting finding" below).
 
 **Google's answer of 2026-12-01:** the homepage and privacy policy "should not be
 hosted on a third-party hosting platform where you can't verify that you own your
@@ -318,7 +333,7 @@ other accounts on "Choose an account", the password manager's list of saved logi
 under the password field, a refused security code, and the phone models on the 2-step
 page. What must stay readable: "AT demo event" (the web's evening rows and its details
 card), the dialogs, the consent pages, the permissions page and the accounts' own
-addresses. The regions (67, with their times) were made by a small script outside the
+addresses. The regions (78 in the end, with their times) were made by a small script outside the
 repository, as they belong to that one recording. To find the times, take single
 frames with `blur.py frame`: a recording writes a frame only when the screen changes,
 and ffmpeg's `fps` filter puts such frames at wrong times.
