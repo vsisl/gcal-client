@@ -92,7 +92,7 @@ fn event_color(event: &Event, calendar: &CalendarListEntry) -> Color {
         .as_deref()
         .and_then(|id| EVENT_COLORS.iter().find(|(known, _)| *known == id))
         .map(|(_, value)| rgb(*value))
-        .or_else(|| calendar.background_color.as_deref().and_then(parse_color))
+        .or_else(|| calendar.display_color().and_then(parse_color))
         .unwrap_or(FALLBACK_COLOR)
 }
 
@@ -1495,8 +1495,7 @@ impl View {
                     text: entry.display_name().into(),
                     email: account.email.as_str().into(),
                     color: entry
-                        .background_color
-                        .as_deref()
+                        .display_color()
                         .and_then(parse_color)
                         .unwrap_or(FALLBACK_COLOR),
                     shown: calendar.shown,
@@ -2195,7 +2194,7 @@ impl View {
             .calendars
             .iter()
             .find(|c| c.account_id == target.account && c.entry.id == target.calendar_id)
-            .and_then(|c| c.entry.background_color.as_deref().and_then(parse_color))
+            .and_then(|c| c.entry.display_color().and_then(parse_color))
             .unwrap_or(FALLBACK_COLOR)
     }
 
@@ -2969,8 +2968,7 @@ impl View {
                 account: emails.get(&c.account_id).copied().unwrap_or("").into(),
                 color: c
                     .entry
-                    .background_color
-                    .as_deref()
+                    .display_color()
                     .and_then(parse_color)
                     .unwrap_or(FALLBACK_COLOR),
             })
@@ -3088,6 +3086,7 @@ const APP_ID: &str = "io.github.vsisl.gcal_client";
 
 pub fn run() -> Result<()> {
     let ui = AppWindow::new()?;
+    ui.set_app_version(env!("CARGO_PKG_VERSION").into());
     // After the first window is made (before it, Slint has no platform to tell and
     // answers with an error) and before it is shown. A desktop that does not take the
     // name is no reason to stop.
@@ -3815,7 +3814,8 @@ mod tests {
             color_id: Some("11".into()),
             ..Event::default()
         };
-        assert_eq!(event_color(&plain, &calendar), rgb(0x16a765));
+        // The API's classic green is drawn as the web draws it: Basil.
+        assert_eq!(event_color(&plain, &calendar), rgb(0x0b8043));
         assert_eq!(event_color(&coloured, &calendar), rgb(0xd50000));
     }
 

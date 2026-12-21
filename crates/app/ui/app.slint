@@ -820,6 +820,8 @@ export component AppWindow inherits Window {
     // a new choice.
     in-out property <int> week-start-choice;
     in-out property <int> clock-choice;
+    // The app's own version, shown at the foot of the settings.
+    in property <string> app-version;
     callback week-start-chosen(int);
     callback clock-chosen(int);
     // Light or dark: 0 as the desktop, 1 light, 2 dark. Rust sets the remembered choice
@@ -4097,6 +4099,16 @@ export component AppWindow inherits Window {
                                 root.settings-permissions = true;
                             }
                         }
+                    }
+
+                    Rectangle {
+                        height: 8px;
+                    }
+
+                    Text {
+                        text: @tr("Version {}", root.app-version);
+                        font-size: 12px;
+                        color: Theme.text-dim;
                     }
                 }
 

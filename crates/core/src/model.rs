@@ -34,6 +34,15 @@ pub struct CalendarListEntry {
     pub default_reminders: Vec<Reminder>,
 }
 
+impl CalendarListEntry {
+    /// The calendar's colour as the web app draws it (see [`crate::colors`]).
+    pub fn display_color(&self) -> Option<&str> {
+        self.background_color
+            .as_deref()
+            .map(crate::colors::modern_calendar_color)
+    }
+}
+
 /// One notification before an event: how, and how many minutes ahead.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Reminder {
