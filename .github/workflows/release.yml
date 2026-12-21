@@ -50,6 +50,7 @@ jobs:
             runner: ubuntu-22.04-arm
             appimagetool_sha256: 04f45ea45b5aa07bb2b071aed9dbf7a5185d3953b11b47358c1311f11ea94a96
             runtime_sha256: 00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444
+    name: appimage (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     env:
       ARCH: ${{ matrix.arch }}
@@ -105,6 +106,9 @@ jobs:
           GCAL_CLIENT_SECRET: ${{ secrets.GCAL_CLIENT_SECRET }}
         run: cargo build --release -p gcal-client
       - name: Pack the AppImage
+        # bash, which Actions runs with pipefail: the checks below read the AppImage's
+        # output through a pipe, and a failing AppImage must fail the step.
+        shell: bash
         env:
           # Through the environment, not pasted into the script: it comes from a file
           # anyone with a branch can change.
@@ -118,6 +122,10 @@ jobs:
           dist/*.AppImage --appimage-extract-and-run --version | tee version.txt
           grep -Fx "gcal-client $VERSION" version.txt
           test -f "dist/gcal-client-$VERSION-$ARCH.AppImage.zsync"
+          # The update information is this processor's: one for the other would make
+          # Gear Lever fetch the wrong file.
+          dist/*.AppImage --appimage-updateinformation | tee update.txt
+          grep -Fx "$UPDATE_INFORMATION" update.txt
           # A release without the key would make every user create a Google project of
           # their own: a tag fails here instead. Other runs only show which it is.
           if [ "$GITHUB_REF_TYPE" = tag ]; then
@@ -148,4 +156,15 @@ jobs:
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+        # Exactly the four files of this version, named: a release that lacks one
+        # processor would leave its users without updates, so it is not published.
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          files=()
+          for arch in x86_64 aarch64; do
+            for file in "gcal-client-$version-$arch.AppImage" "gcal-client-$version-$arch.AppImage.zsync"; do
+              test -f "dist/$file" || { echo "dist/$file is missing" >&2; exit 1; }
+              files+=("dist/$file")
+            done
+          done
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
