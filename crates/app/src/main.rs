@@ -42,9 +42,46 @@ pub(crate) fn open_store() -> Result<Store> {
     Ok(Store::open(&dir.join("cache.db"))?)
 }
 
+/// The sign-in key of the released app, built in by the release workflow from the
+/// repository's GitHub secrets. Never in the source: Google's terms forbid publishing it
+/// there. A build anywhere else has none.
+fn built_in_key() -> Option<ClientConfig> {
+    built_in(
+        option_env!("GCAL_CLIENT_ID"),
+        option_env!("GCAL_CLIENT_SECRET"),
+    )
+}
+
+fn built_in(id: Option<&str>, secret: Option<&str>) -> Option<ClientConfig> {
+    // An unset secret in the workflow arrives as an empty value, not as none.
+    let id = id.map(str::trim).filter(|id| !id.is_empty())?;
+    Some(ClientConfig {
+        client_id: id.to_owned(),
+        client_secret: secret
+            .map(str::trim)
+            .filter(|secret| !secret.is_empty())
+            .map(str::to_owned),
+    })
+}
+
+/// A developer's own key in `client.toml` comes first, so that a developer signs in with
+/// their own Google project even with a released AppImage. A file that is there but
+/// broken is an error: falling back to the built-in key would hide it.
+fn choose_key(path: &std::path::Path, built_in: Option<ClientConfig>) -> Result<ClientConfig> {
+    if path.exists() {
+        return ClientConfig::load(path).context("the Google sign-in key in this file is invalid");
+    }
+    built_in.with_context(|| {
+        format!(
+            "this build has no Google sign-in key: put your own into {} \
+             (README, \"Building from source\")",
+            path.display()
+        )
+    })
+}
+
 pub(crate) fn load_config() -> Result<ClientConfig> {
-    let path = config_path()?;
-    ClientConfig::load(&path).context("the Google sign-in key is missing or invalid (see README)")
+    choose_key(&config_path()?, built_in_key())
 }
 
 async fn login() -> Result<()> {
@@ -257,6 +294,14 @@ fn main() -> Result<()> {
         match args.as_slice() {
             ["--version"] => {
                 println!("gcal-client {}", env!("CARGO_PKG_VERSION"));
+                // Which build this is, for the release check and for bug reports; never
+                // the key itself.
+                let key = if built_in_key().is_some() {
+                    "built in"
+                } else {
+                    "none built in"
+                };
+                println!("sign-in key: {key}");
                 Ok(())
             }
             ["login"] => login().await,
@@ -284,6 +329,68 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A new, empty folder of this test's own.
+    fn folder() -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "gcal-client-key-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn key(id: &str) -> ClientConfig {
+        ClientConfig {
+            client_id: id.into(),
+            client_secret: None,
+        }
+    }
+
+    #[test]
+    fn built_in_key_needs_an_id_and_ignores_empty_values() {
+        assert!(built_in(None, Some("s")).is_none());
+        assert!(built_in(Some(""), Some("s")).is_none());
+        assert!(built_in(Some("  "), None).is_none());
+        let found = built_in(Some("id.apps.googleusercontent.com\n"), Some("")).unwrap();
+        assert_eq!(found.client_id, "id.apps.googleusercontent.com");
+        assert!(found.client_secret.is_none());
+        let found = built_in(Some("id"), Some(" s ")).unwrap();
+        assert_eq!(found.client_secret.as_deref(), Some("s"));
+    }
+
+    #[test]
+    fn a_developers_file_comes_before_the_built_in_key() {
+        let path = folder().join("client.toml");
+        std::fs::write(&path, "client_id = \"own\"").unwrap();
+        assert_eq!(
+            choose_key(&path, Some(key("built"))).unwrap().client_id,
+            "own"
+        );
+    }
+
+    #[test]
+    fn without_a_file_the_built_in_key_is_used_or_the_error_says_where_to_put_one() {
+        let path = folder().join("client.toml");
+        assert_eq!(
+            choose_key(&path, Some(key("built"))).unwrap().client_id,
+            "built"
+        );
+        let error = format!("{:#}", choose_key(&path, None).unwrap_err());
+        assert!(error.contains("no Google sign-in key"), "{error}");
+        assert!(error.contains("client.toml"), "{error}");
+    }
+
+    #[test]
+    fn a_broken_file_is_an_error_even_with_a_built_in_key() {
+        let path = folder().join("client.toml");
+        std::fs::write(&path, "client_id = ").unwrap();
+        assert!(choose_key(&path, Some(key("built"))).is_err());
+    }
 
     #[test]
     fn printable_drops_escape_sequences_but_keeps_text() {
