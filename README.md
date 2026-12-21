@@ -21,62 +21,58 @@ accounts in one view, the way the phone app does and the web interface does not.
 Not affiliated with or endorsed by Google. Google Calendar is a trademark of Google LLC.
 Homepage: <https://www.vaclavsisl.cz/projects/gcal-client>.
 
-**Status:** early development. Linux only so far. `gcal-client` is a
-working name.
+**Status:** early development, first release. `gcal-client` is a working name.
 
-## What it can do
+## Features
 
-| Works | Not yet |
+| Feature | |
 |---|---|
-| Several accounts merged in one view, calendars ticked on and off; a colleague's calendar added by their address | "Find a time", rooms, creating and sharing calendars |
-| Day, week, a few days, month, year and schedule views; go to date | Search |
-| Create, edit, move, resize and delete events, with undo (two exceptions, see below) | Date and time pickers (dates and times are typed), custom repeat rules |
-| Repeating events: "this / this and following / all"; guests (also optional ones, suggested from your contacts, shown with their pictures), answering invitations, Google Meet links, several notifications per event | Notifications shown on the desktop, tray icon, running in the background |
-| Settings: theme, first day of the week, 12/24-hour clock, zoom | Tasks, birthdays, out of office and other special entries |
-| Works offline for viewing; syncs every five minutes | A Flatpak, Windows and macOS |
+| Several Google accounts in one view, each calendar ticked on and off | ✅ |
+| Day, week, a few days, month, year and schedule views; go to a date | ✅ |
+| Create, edit, move, resize and delete events, with undo | ✅ |
+| Repeating events: change "this / this and following / all" | ✅ |
+| Guests: suggested from your contacts and your organisation's directory, shown with their pictures; optional guests | ✅ |
+| Answering invitations | ✅ |
+| Google Meet links | ✅ |
+| Several notifications per event | ✅ |
+| Adding a colleague's or a public calendar to your list | ✅ |
+| Settings: theme, first day of the week, 12/24-hour clock, zoom | ✅ |
+| Works offline for viewing; syncs every five minutes | ✅ |
+| Notifications on the desktop, tray icon, running in the background | coming soon |
+| Picking dates and times from a small month and a list | coming soon |
+| Custom repeat rules | coming soon |
+| Search | coming soon |
+| Tasks, birthdays, out of office and other special entries | coming soon |
+| "Find a time" and rooms | coming soon |
+| Creating and sharing calendars; importing and exporting .ics files | coming soon |
+
+[Propose further features](https://github.com/vsisl/gcal-client/issues/new?labels=enhancement&title=Feature%3A%20)
+
+## Supported platforms
+
+| Platform | x86_64 (Intel, AMD) | arm64 |
+|---|---|---|
+| Linux | ✅ | ✅ |
+| Windows | coming soon | coming soon |
+| macOS | coming soon | coming soon |
 
 ## Install
 
-1. Download `gcal-client-<version>-x86_64.AppImage` from the
-   [latest release](https://github.com/vsisl/gcal-client/releases/latest).
+1. Download the AppImage for your processor from the
+   [latest release](https://github.com/vsisl/gcal-client/releases/latest):
+   `gcal-client-<version>-x86_64.AppImage` for Intel and AMD, or
+   `gcal-client-<version>-aarch64.AppImage` for arm64 (`uname -m` tells which).
 2. Either open it with [Gear Lever](https://flathub.org/apps/it.mijorus.gearlever), which
    adds it to your applications and **keeps it up to date** (it finds new releases by
-   itself), or make it executable and start it:
+   itself), or make it executable and start it (with the name of the file you downloaded):
 
    ```sh
-   chmod +x gcal-client-*-x86_64.AppImage
-   ./gcal-client-*-x86_64.AppImage
+   chmod +x gcal-client-0.1.0-x86_64.AppImage
+   ./gcal-client-0.1.0-x86_64.AppImage
    ```
-
-3. Create your own Google sign-in key, once (next section). Without it the app starts but
-   cannot sign in.
 
 It needs a 64-bit Linux desktop (Wayland or X11) with a keyring such as GNOME Keyring or
 KWallet, where it keeps the accounts' sign-ins.
-
-## Your own Google sign-in key
-
-Google does not allow an open-source project to publish its sign-in key, and this app has
-not been through Google's review yet. Until it has, everyone who runs it creates a key of
-their own, once. It is free and takes about ten minutes. (Getting the app reviewed, so
-that this step goes away, is under way: see [plans/google-review.md](plans/google-review.md).)
-
-1. Open the [Google Cloud Console](https://console.cloud.google.com/) and create a project.
-2. Under **APIs & Services → Library**, enable the **Google Calendar API** and, for
-   suggestions of guests and profile pictures, the **People API**.
-3. Under **APIs & Services → OAuth consent screen** (also called "Google Auth Platform"),
-   set the app up as **External**, and add every Google account you want to use as a
-   **test user**.
-4. Under **Credentials → Create credentials → OAuth client ID**, choose **Desktop app**.
-5. Put the client ID and secret it shows into `~/.config/gcal-client/client.toml`:
-
-   ```toml
-   client_id = "1234567890-abc.apps.googleusercontent.com"
-   client_secret = "GOCSPX-..."
-   ```
-
-Keep that file to yourself and never commit it. While the Google project is in "testing",
-Google ends each sign-in after seven days; the app then asks you to add the account again.
 
 ## Using it
 
@@ -130,7 +126,7 @@ shows what it fetched last and lets you change nothing until the connection is b
 
 | What | Where |
 |---|---|
-| Your sign-in key | `~/.config/gcal-client/client.toml` |
+| Your own sign-in key, if you made one (needed by a build from source; a released AppImage uses it in place of its own) | `~/.config/gcal-client/client.toml` |
 | The accounts' sign-ins | The system keyring (GNOME Keyring, KWallet, ...), never a plain file |
 | A copy of your calendars, and the app's settings | `~/.local/share/gcal-client/cache.db` |
 
@@ -170,6 +166,33 @@ Then:
 ```sh
 cargo run --release -p gcal-client
 ```
+
+`gcal-client --version` says whether a build has a sign-in key built in.
+
+### Your own Google sign-in key
+
+The released AppImages carry the app's sign-in key, which Google has verified. Google does
+not allow an open-source project to publish that key in its source, so a build of your
+own has none: it needs a key of your own, made once. It is free and takes about ten
+minutes. A key of your own is also used by a released AppImage, in place of the built-in
+one, as long as the file below exists.
+
+1. Open the [Google Cloud Console](https://console.cloud.google.com/) and create a project.
+2. Under **APIs & Services → Library**, enable the **Google Calendar API** and, for
+   suggestions of guests and profile pictures, the **People API**.
+3. Under **APIs & Services → OAuth consent screen** (also called "Google Auth Platform"),
+   set the app up as **External**, and add every Google account you want to use as a
+   **test user**.
+4. Under **Credentials → Create credentials → OAuth client ID**, choose **Desktop app**.
+5. Put the client ID and secret it shows into `~/.config/gcal-client/client.toml`:
+
+   ```toml
+   client_id = "1234567890-abc.apps.googleusercontent.com"
+   client_secret = "GOCSPX-..."
+   ```
+
+Keep that file to yourself and never commit it. While the Google project is in "testing",
+Google ends each sign-in after seven days; the app then asks you to add the account again.
 
 ## For developers
 

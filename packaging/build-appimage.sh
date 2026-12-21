@@ -3,6 +3,10 @@
 #
 #   build-appimage.sh <binary> <version> <output folder> [<update information>]
 #
+# ARCH is the processor the binary was built for, as the AppImage names it: x86_64
+# (the default) or aarch64. It goes into the file name, which the update information
+# must match.
+#
 # Needs `appimagetool` on the PATH (https://github.com/AppImage/appimagetool) and,
 # with update information, `zsyncmake` (package "zsync").
 #
@@ -26,6 +30,11 @@ binary=$1
 version=$2
 out=$3
 update=${4:-}
+arch=${ARCH:-x86_64}
+case $arch in
+    x86_64 | aarch64) ;;
+    *) echo "ARCH must be x86_64 or aarch64, not $arch" >&2; exit 1 ;;
+esac
 
 id=io.github.vsisl.gcal_client
 here=$(cd "$(dirname "$0")" && pwd)
@@ -56,7 +65,7 @@ chmod 755 "$app/AppRun"
 
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
-name="gcal-client-$version-x86_64.AppImage"
+name="gcal-client-$version-$arch.AppImage"
 # appimagetool writes the .zsync file into the folder it is run in.
 cd "$out"
 set --
@@ -66,5 +75,5 @@ fi
 if [ -n "$update" ]; then
     set -- "$@" --updateinformation "$update"
 fi
-ARCH=x86_64 VERSION="$version" appimagetool "$@" "$app" "$name"
+ARCH=$arch VERSION="$version" appimagetool "$@" "$app" "$name"
 echo "$out/$name"

@@ -143,8 +143,9 @@ clock, print.
 packaging and Flathub submission, release CI injecting the official key, accessibility pass.
 *Brought forward in part (2026-11-16): the AppImage and its release workflow, the README for
 the public, the privacy policy and homepage, and the checklist for Google's review
-(`plans/google-review.md`). Left: the name, the review itself, the official key in releases,
-the Flatpak, the accessibility pass.*
+(`plans/google-review.md`). Google verified the app on 2026-12-21; releases carry its key
+and are built for x86_64 and arm64 (2026-12-21). Left: the name, the Flatpak, the
+accessibility pass.*
 
 **M9 — Windows and macOS** builds, keychains, installers.
 
