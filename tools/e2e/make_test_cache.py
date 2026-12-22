@@ -28,7 +28,8 @@ import tempfile
 
 # The cache's layout this script knows: its version and every table. With another
 # version there may be tables holding other accounts' data that would not be cleaned.
-KNOWN_VERSION = 3
+# Version 4 added accounts.scopes: a column of the account row, deleted with it.
+KNOWN_VERSION = 4
 KNOWN_TABLES = {"accounts", "calendars", "events", "settings"}
 
 

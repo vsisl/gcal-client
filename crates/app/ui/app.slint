@@ -709,6 +709,8 @@ export component AppWindow inherits Window {
     changed month-capacity => {
         root.month-resized();
     }
+    // Settings in the cache were changed from elsewhere (taken from Google).
+    callback prefs-changed();
     // The schedule was scrolled near its end.
     callback schedule-end-reached();
     // A cell of the month view was chosen: show that day.

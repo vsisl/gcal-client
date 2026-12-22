@@ -217,6 +217,39 @@ fn people_in(answer: &Value) -> Vec<Person> {
     people
 }
 
+/// The few of the account's Google Calendar settings the app takes over, once, when
+/// the first account is added: the web shows them that way to the same person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UserSettings {
+    /// The first day of the week, counted from Monday (0) to Sunday (6).
+    pub week_start: Option<u32>,
+    pub twelve_hour: Option<bool>,
+}
+
+impl UserSettings {
+    /// Reads the items of `settings.list` (`{"id": …, "value": …}`). Google counts
+    /// `weekStart` from Sunday ("0"); anything unknown is left out.
+    pub fn from_items(items: &[Value]) -> Self {
+        let mut settings = UserSettings::default();
+        for item in items {
+            let value = item.get("value").and_then(Value::as_str);
+            match (item.get("id").and_then(Value::as_str), value) {
+                (Some("weekStart"), Some(day)) => {
+                    settings.week_start = day
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|day| *day < 7)
+                        .map(|day| (day + 6) % 7);
+                }
+                (Some("format24HourTime"), Some("true")) => settings.twelve_hour = Some(false),
+                (Some("format24HourTime"), Some("false")) => settings.twelve_hour = Some(true),
+                _ => {}
+            }
+        }
+        settings
+    }
+}
+
 /// Every item of a collection, plus the token to ask only for changes next time.
 #[derive(Debug)]
 pub struct Listing {
@@ -312,6 +345,14 @@ impl GoogleClient {
             &|_| (),
         )
         .await
+    }
+
+    /// The account's settings in Google Calendar (week start, clock, ...).
+    pub async fn user_settings(&self) -> Result<UserSettings, ApiError> {
+        let listing = self
+            .list(&["users", "me", "settings"], &[], None, &|_| ())
+            .await?;
+        Ok(UserSettings::from_items(&listing.items))
     }
 
     /// A calendar's events: everything, or only changes since `sync_token`.
@@ -1329,6 +1370,48 @@ mod tests {
         });
         assert!(!refused.is_transient());
         assert!(!ApiError::Auth(AuthError::Expired).is_transient());
+    }
+
+    #[test]
+    fn google_settings_are_read_in_the_apps_terms() {
+        let items = [
+            json!({"id": "weekStart", "value": "0"}),
+            json!({"id": "format24HourTime", "value": "false"}),
+            json!({"id": "timezone", "value": "Europe/Prague"}),
+        ];
+        assert_eq!(
+            UserSettings::from_items(&items),
+            UserSettings {
+                week_start: Some(6),
+                twelve_hour: Some(true)
+            }
+        );
+        let monday = [json!({"id": "weekStart", "value": "1"})];
+        assert_eq!(UserSettings::from_items(&monday).week_start, Some(0));
+        let saturday = [json!({"id": "weekStart", "value": "6"})];
+        assert_eq!(UserSettings::from_items(&saturday).week_start, Some(5));
+        let odd = [
+            json!({"id": "weekStart", "value": "9"}),
+            json!({"id": "format24HourTime"}),
+        ];
+        assert_eq!(UserSettings::from_items(&odd), UserSettings::default());
+    }
+
+    #[tokio::test]
+    async fn fetches_the_accounts_settings() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/users/me/settings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "items": [{"id": "weekStart", "value": "1"},
+                          {"id": "format24HourTime", "value": "true"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let settings = client(&server).await.user_settings().await.unwrap();
+        assert_eq!(settings.week_start, Some(0));
+        assert_eq!(settings.twelve_hour, Some(false));
     }
 
     #[tokio::test]

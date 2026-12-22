@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail};
 use gcal_core::{Event, EventTime};
 use gcal_google::{
     ApiError, AuthError, ClientConfig, Endpoints, GoogleClient, HttpClient, Permission, TokenSet,
+    UserSettings,
 };
 use gcal_store::{AccountId, Store};
 use gcal_sync::{Progress, SyncError, SyncReport};
@@ -21,7 +22,7 @@ use slint::Weak;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Mutex, watch};
 
-use crate::gui::{AppWindow, StatusKind};
+use crate::gui::{AppWindow, SETTINGS_SEEDED, StatusKind, TWELVE_HOUR, WEEK_START};
 use crate::pictures::{PICTURE_SIZE, round_picture};
 use crate::vault::Vault;
 use crate::{load_config, open_store};
@@ -807,6 +808,9 @@ impl Worker {
         self.pictures.borrow_mut().forget_account(account);
         self.data_changed();
         let result = self.sync_account(&client, &mut store, account).await;
+        if result.is_ok() {
+            self.seed_settings(&client, &store).await;
+        }
         if let Some(problem) = sync_problem(&email, &result) {
             bail!(problem);
         }
@@ -928,6 +932,24 @@ impl Worker {
         self.sync_accounts().await
     }
 
+    /// Takes the week's first day and the clock from the account's settings at Google,
+    /// once for the app (the first account to sync), so that the app starts out as the
+    /// web looks to the same person. A choice made in the app's settings is kept. If
+    /// Google cannot be asked now, the next sync tries again.
+    async fn seed_settings(&self, client: &GoogleClient, store: &Store) {
+        if !matches!(store.setting(SETTINGS_SEEDED), Ok(None)) {
+            return;
+        }
+        let Ok(google) = client.user_settings().await else {
+            return;
+        };
+        if seed_settings_from(store, google).is_ok() {
+            let _ = self
+                .ui
+                .upgrade_in_event_loop(|ui| ui.invoke_prefs_changed());
+        }
+    }
+
     /// Syncs every account. The caller holds the cache lock.
     async fn sync_accounts(&self) -> Result<()> {
         let mut store = open_store()?;
@@ -959,6 +981,9 @@ impl Worker {
                 continue;
             }
             reached |= result.is_ok();
+            if result.is_ok() {
+                self.seed_settings(&client, &store).await;
+            }
             problems.extend(sync_problem(&account.email, &result));
             // Google says with every access token what the account allows: that is how
             // it is learnt for an account signed in before the app kept it, and how a
@@ -1496,6 +1521,24 @@ fn restorable(mut resource: Value) -> Value {
     resource
 }
 
+/// Writes Google's week start and clock into the app's settings where the user has not
+/// chosen them, and notes that this was done.
+fn seed_settings_from(store: &Store, google: UserSettings) -> Result<()> {
+    let pairs = [
+        (WEEK_START, google.week_start),
+        (TWELVE_HOUR, google.twelve_hour.map(u32::from)),
+    ];
+    for (key, value) in pairs {
+        if let Some(value) = value
+            && store.setting(key)?.is_none()
+        {
+            store.set_setting(key, &value.to_string())?;
+        }
+    }
+    store.set_setting(SETTINGS_SEEDED, "1")?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1623,6 +1666,23 @@ mod tests {
                 Permission::Contacts
             ]))),
             vec![Permission::Contacts, Permission::Directory]
+        );
+    }
+
+    #[test]
+    fn googles_settings_fill_only_what_the_user_has_not_chosen() {
+        let store = Store::open_in_memory().unwrap();
+        store.set_setting(WEEK_START, "0").unwrap();
+        let google = UserSettings {
+            week_start: Some(6),
+            twelve_hour: Some(true),
+        };
+        seed_settings_from(&store, google).unwrap();
+        assert_eq!(store.setting(WEEK_START).unwrap().as_deref(), Some("0"));
+        assert_eq!(store.setting(TWELVE_HOUR).unwrap().as_deref(), Some("1"));
+        assert_eq!(
+            store.setting(SETTINGS_SEEDED).unwrap().as_deref(),
+            Some("1")
         );
     }
 

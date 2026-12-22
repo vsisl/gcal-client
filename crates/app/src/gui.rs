@@ -43,8 +43,11 @@ const NEW_EVENT_CALENDAR: &str = "new_event_calendar";
 const THEME: &str = "theme";
 /// Settings: the first day of the week (0 Monday to 6 Sunday), whether times are shown
 /// on the 12-hour clock (1) and the view that was open last (its place in `Span::ALL`).
-const WEEK_START: &str = "week_start";
-const TWELVE_HOUR: &str = "twelve_hour";
+pub(crate) const WEEK_START: &str = "week_start";
+pub(crate) const TWELVE_HOUR: &str = "twelve_hour";
+/// Set once the week start and clock were taken from the first account's settings
+/// at Google (`worker::seed_settings`).
+pub(crate) const SETTINGS_SEEDED: &str = "settings_seeded";
 const LAST_VIEW: &str = "last_view";
 /// Setting: how many days the custom view shows.
 const CUSTOM_DAYS: &str = "custom_days";
@@ -1902,6 +1905,20 @@ impl View {
         self.refresh();
     }
 
+    /// Reads the settings kept in the cache and shows them.
+    fn load_prefs(&self) {
+        let number =
+            |key: &str| -> Option<u32> { self.store.setting(key).ok().flatten()?.parse().ok() };
+        PREFS.set(Prefs {
+            week_start: number(WEEK_START).filter(|day| *day < 7).unwrap_or(0),
+            twelve_hour: number(TWELVE_HOUR) == Some(1),
+            custom_days: number(CUSTOM_DAYS)
+                .filter(|days| (2..=7).contains(days))
+                .map_or(4, i64::from),
+        });
+        self.apply_prefs();
+    }
+
     /// Changes the view and remembers it: the app opens on the view it was closed with.
     fn set_span(&self, span: Span) {
         self.span.set(span);
@@ -3186,14 +3203,14 @@ pub fn run() -> Result<()> {
     ui.set_sidebar(ModelRc::from(view.sidebar.clone()));
     let number =
         |key: &str| -> Option<u32> { view.store.setting(key).ok().flatten()?.parse().ok() };
-    PREFS.set(Prefs {
-        week_start: number(WEEK_START).filter(|day| *day < 7).unwrap_or(0),
-        twelve_hour: number(TWELVE_HOUR) == Some(1),
-        custom_days: number(CUSTOM_DAYS)
-            .filter(|days| (2..=7).contains(days))
-            .map_or(4, i64::from),
+    view.load_prefs();
+    ui.on_prefs_changed({
+        let view = view.clone();
+        move || {
+            view.load_prefs();
+            view.refresh();
+        }
     });
-    view.apply_prefs();
     if let Some(span) = number(LAST_VIEW).and_then(|index| Span::ALL.get(index as usize)) {
         view.span.set(*span);
     }

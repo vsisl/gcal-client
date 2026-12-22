@@ -7,8 +7,8 @@ mod pkce;
 
 pub use auth::{AuthError, PendingLogin, TokenSet, begin_login};
 pub use client::{
-    ApiError, GoogleClient, Listing, Person, download_picture, picture_address_allowed,
-    picture_http_client,
+    ApiError, GoogleClient, Listing, Person, UserSettings, download_picture,
+    picture_address_allowed, picture_http_client,
 };
 pub use config::{ClientConfig, ConfigError, Endpoints};
 /// The HTTP client type the API client is built on, re-exported so callers share one.
