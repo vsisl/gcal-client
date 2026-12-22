@@ -52,6 +52,8 @@ pub(crate) const TWELVE_HOUR: &str = "twelve_hour";
 pub(crate) const SETTINGS_SEEDED: &str = "settings_seeded";
 /// Setting: the app goes on running in the tray when its window is closed.
 const KEEP_RUNNING: &str = "keep_running";
+/// Setting: the secondary time zone, by its IANA name; absent for none.
+const SECOND_ZONE: &str = "second_zone";
 const LAST_VIEW: &str = "last_view";
 /// Setting: how many days the custom view shows.
 const CUSTOM_DAYS: &str = "custom_days";
@@ -241,6 +243,8 @@ struct Prefs {
     twelve_hour: bool,
     /// How many days the custom view shows: 2 to 7.
     custom_days: i64,
+    /// A second zone whose hours are shown beside the day columns, as on the web.
+    second_zone: Option<Tz>,
 }
 
 thread_local! {
@@ -253,6 +257,7 @@ thread_local! {
             week_start: 0,
             twelve_hour: false,
             custom_days: 4,
+            second_zone: None,
         })
     };
 }
@@ -691,6 +696,39 @@ fn reminder_body(start: EventTime, end: EventTime, event: &Event, zone: Tz) -> S
         Some(location) => format!("{when}\n{location}"),
         None => when,
     }
+}
+
+/// The hours beside the day columns in a second zone: what the clock there says at
+/// each full hour of `day` on the computer's clock. The first is left empty, like the
+/// main column's.
+fn second_hour_labels(day: NaiveDate, local: Tz, second: Tz, twelve_hour: bool) -> Vec<String> {
+    (0..24)
+        .map(|hour| {
+            let Some(instant) = day
+                .and_hms_opt(hour, 0, 0)
+                .and_then(|time| time.and_local_timezone(local).earliest())
+            else {
+                return String::new();
+            };
+            if hour == 0 {
+                return String::new();
+            }
+            let there = instant.with_timezone(&second);
+            if there.minute() == 0 {
+                hour_label(there.hour(), twelve_hour)
+            } else {
+                clock_text(there.hour(), there.minute(), twelve_hour)
+            }
+        })
+        .collect()
+}
+
+/// The short name of a zone on `day` ("CET", "EST"), as above the hours on the web.
+fn zone_abbreviation(day: NaiveDate, zone: Tz) -> String {
+    day.and_hms_opt(12, 0, 0)
+        .and_then(|noon| noon.and_local_timezone(zone).earliest())
+        .map(|noon| noon.format("%Z").to_string())
+        .unwrap_or_default()
 }
 
 /// Makes `model` equal to `rows` while touching only the rows that differ. Replacing a
@@ -1475,7 +1513,30 @@ impl View {
             week_start,
             twelve_hour,
             custom_days,
+            second_zone,
         } = prefs();
+        let today = self.today();
+        let (second_hours, second_name) = match second_zone {
+            Some(second) => (
+                second_hour_labels(today, self.zone, second, twelve_hour),
+                zone_abbreviation(today, second),
+            ),
+            None => (Vec::new(), String::new()),
+        };
+        ui.set_second_hour_labels(ModelRc::from(Rc::new(VecModel::from(
+            second_hours
+                .into_iter()
+                .map(SharedString::from)
+                .collect::<Vec<_>>(),
+        ))));
+        ui.set_second_zone_label(second_name.into());
+        ui.set_zone_label(zone_abbreviation(today, self.zone).into());
+        ui.set_second_zone_text(
+            second_zone
+                .map(|z| z.name().to_owned())
+                .unwrap_or_default()
+                .into(),
+        );
         ui.set_custom_days(custom_days as i32);
         ui.set_custom_days_choice(custom_days as i32 - 2);
         // 2026-11-16 is a Monday.
@@ -2184,6 +2245,12 @@ impl View {
             custom_days: number(CUSTOM_DAYS)
                 .filter(|days| (2..=7).contains(days))
                 .map_or(4, i64::from),
+            second_zone: self
+                .store
+                .setting(SECOND_ZONE)
+                .ok()
+                .flatten()
+                .and_then(|name| name.parse().ok()),
         });
         self.apply_prefs();
     }
@@ -4086,6 +4153,37 @@ pub fn run(hidden: bool) -> Result<()> {
     tray.on_quit_app(|| {
         let _ = slint::quit_event_loop();
     });
+    ui.on_second_zone_chosen({
+        let view = view.clone();
+        move |text| {
+            let Some(ui) = view.ui.upgrade() else { return };
+            let text = text.trim();
+            let zone = if text.is_empty() {
+                None
+            } else {
+                match text.parse::<Tz>() {
+                    Ok(zone) => Some(zone),
+                    Err(_) => {
+                        ui.set_second_zone_error(
+                            "No such time zone. Write it as Region/City, such as \
+                             America/New_York."
+                                .into(),
+                        );
+                        return;
+                    }
+                }
+            };
+            ui.set_second_zone_error(SharedString::new());
+            let _ = view
+                .store
+                .set_setting(SECOND_ZONE, zone.map_or("", |z| z.name()));
+            PREFS.set(Prefs {
+                second_zone: zone,
+                ..prefs()
+            });
+            view.apply_prefs();
+        }
+    });
     ui.on_keep_running_chosen({
         let tray = tray.as_weak();
         let view = view.clone();
@@ -4323,6 +4421,20 @@ mod tests {
             take_due(&mut reminders, at("2026-12-22T09:00:00Z")).len(),
             1
         );
+    }
+
+    #[test]
+    fn a_second_zone_labels_the_hours_with_its_own_clock() {
+        let day = date("2026-12-22");
+        let prague = chrono_tz::Europe::Prague;
+        let labels = second_hour_labels(day, prague, chrono_tz::America::New_York, false);
+        assert_eq!(labels.len(), 24);
+        assert_eq!(labels[0], "");
+        // 9:00 in Prague is 3:00 in New York in December.
+        assert_eq!(labels[9], "3:00");
+        let india = second_hour_labels(day, prague, chrono_tz::Asia::Kolkata, true);
+        assert_eq!(india[9], "1:30pm");
+        assert_eq!(zone_abbreviation(day, chrono_tz::America::New_York), "EST");
     }
 
     #[test]

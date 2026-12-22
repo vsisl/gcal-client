@@ -930,6 +930,15 @@ export component AppWindow inherits Window {
     property <bool> settings-permissions;
     // The hours' labels beside the day columns, in the clock that was chosen.
     in property <[string]> hour-labels;
+    // The secondary time zone: its hours beside the main ones, and the short names of
+    // both above them; empty when there is none.
+    in property <[string]> second-hour-labels;
+    in property <string> second-zone-label;
+    in property <string> zone-label;
+    // The settings' field: the zone's name, and why a typed one was refused.
+    in property <string> second-zone-text;
+    in-out property <string> second-zone-error;
+    callback second-zone-chosen(string);
     // Choices of the settings card: the week's first day (Monday, Sunday, Saturday)
     // and the clock (24 hours, 12 hours). Rust sets what is remembered and is told of
     // a new choice.
@@ -1170,7 +1179,7 @@ export component AppWindow inherits Window {
     }
     // The height of an hour when two fingers began to pinch.
     property <length> pinch-start;
-    property <length> gutter: 56px;
+    property <length> gutter: root.second-zone-label != "" ? 104px : 56px;
     property <length> head-h: 80px;
     property <length> bar-h: 22px;
     property <length> strip-h: Math.max(1, root.all-day-rows) * bar-h + 6px;
@@ -1926,6 +1935,26 @@ export component AppWindow inherits Window {
                             }
                         }
 
+                        // The zones' short names, above their hours.
+                        if root.second-zone-label != "": Text {
+                            x: 0;
+                            y: head-h + 4px;
+                            width: 44px;
+                            horizontal-alignment: right;
+                            text: root.second-zone-label;
+                            font-size: 10px;
+                            color: Theme.text-dim;
+                        }
+                        if root.second-zone-label != "": Text {
+                            x: 0;
+                            y: head-h + 4px;
+                            width: gutter - 12px;
+                            horizontal-alignment: right;
+                            text: root.zone-label;
+                            font-size: 10px;
+                            color: Theme.text-dim;
+                        }
+
                         // All-day strip.
                         for d in root.day-count: Rectangle {
                             x: gutter + d * day-w;
@@ -2098,6 +2127,17 @@ export component AppWindow inherits Window {
                                 width: gutter - 12px;
                                 horizontal-alignment: right;
                                 text: root.hour-labels[h];
+                                font-size: 10px;
+                                color: Theme.text-dim;
+                            }
+                            // The secondary zone's hours, in a column of their own left
+                            // of the main ones.
+                            for label[h] in root.second-hour-labels: Text {
+                                x: 0;
+                                y: h * hour-h - 7px;
+                                width: 44px;
+                                horizontal-alignment: right;
+                                text: label;
                                 font-size: 10px;
                                 color: Theme.text-dim;
                             }
@@ -4477,6 +4517,32 @@ export component AppWindow inherits Window {
                             root.clock-choice = i;
                             root.clock-chosen(i);
                         }
+                    }
+
+                    Rectangle {
+                        height: 8px;
+                    }
+
+                    Text {
+                        text: @tr("Secondary time zone");
+                        font-size: 12px;
+                        font-weight: 500;
+                        color: Theme.text-dim;
+                    }
+
+                    Field {
+                        hint: @tr("None (such as America/New_York)");
+                        value: root.second-zone-text;
+                        accepted(text) => {
+                            root.second-zone-chosen(text);
+                        }
+                    }
+
+                    if root.second-zone-error != "": Text {
+                        text: root.second-zone-error;
+                        font-size: 12px;
+                        color: Theme.danger;
+                        wrap: word-wrap;
                     }
 
                     Rectangle {
