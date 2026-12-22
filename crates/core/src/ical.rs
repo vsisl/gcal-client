@@ -68,8 +68,10 @@ pub fn export(name: &str, events: &[Event], now: DateTime<Utc>) -> String {
         if let Some(original) = &event.original_start_time {
             line(&mut out, &format!("RECURRENCE-ID{}", when(original)));
         }
-        for rule in &event.recurrence {
-            // Google's lines are iCalendar already (RRULE, EXDATE, RDATE).
+        // Google's lines are iCalendar already; only the repeat properties are taken,
+        // and none with a line break, which could add properties or whole events
+        // (the event may come from a stranger's calendar).
+        for rule in event.recurrence.iter().filter(|rule| is_repeat_line(rule)) {
             line(&mut out, rule);
         }
         if let Some(gone) = cancelled.get(event.id.as_str()) {
@@ -96,6 +98,17 @@ pub fn export(name: &str, events: &[Event], now: DateTime<Utc>) -> String {
     }
     line(&mut out, "END:VCALENDAR");
     out
+}
+
+/// Whether `text` is one repeat property (RRULE, EXRULE, RDATE, EXDATE) and nothing
+/// more.
+fn is_repeat_line(text: &str) -> bool {
+    let name = text.split([':', ';']).next().unwrap_or("");
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "RRULE" | "EXRULE" | "RDATE" | "EXDATE"
+    ) && text.contains(':')
+        && !text.chars().any(char::is_control)
 }
 
 /// A start or end as a property's parameters and value: `;VALUE=DATE:20261224`,
@@ -257,6 +270,26 @@ mod tests {
         }
         let unfolded = out.replace("\r\n ", "");
         assert_eq!(unfolded, format!("SUMMARY:{}\r\n", "ž".repeat(60)));
+    }
+
+    #[test]
+    fn only_plain_repeat_lines_are_written() {
+        assert!(is_repeat_line("RRULE:FREQ=WEEKLY;BYDAY=MO"));
+        assert!(is_repeat_line("EXDATE;TZID=Europe/Prague:20261223T090000"));
+        assert!(!is_repeat_line(
+            "RRULE:FREQ=DAILY\r\nEND:VEVENT\r\nBEGIN:VEVENT"
+        ));
+        assert!(!is_repeat_line("ATTACH:https://example.com/x"));
+        assert!(!is_repeat_line("RRULE"));
+        let event = Event {
+            id: "x".into(),
+            start: Some(at("2026-12-21T08:00:00Z")),
+            end: Some(at("2026-12-21T08:30:00Z")),
+            recurrence: vec!["RRULE:FREQ=DAILY\nSUMMARY:injected".into()],
+            ..Event::default()
+        };
+        let text = export("x", &[event], now());
+        assert!(!text.contains("injected"));
     }
 
     #[test]
