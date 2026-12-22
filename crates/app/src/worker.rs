@@ -362,6 +362,7 @@ async fn run(ui: Weak<AppWindow>, mut commands: UnboundedReceiver<Command>) {
         .build()
         .unwrap_or_default();
     let picture_http = gcal_google::picture_http_client(CONNECT_TIMEOUT, REQUEST_TIMEOUT).ok();
+    tokio::task::spawn_local(crate::instance::serve(ui.clone()));
     let worker = Worker {
         ui,
         http,

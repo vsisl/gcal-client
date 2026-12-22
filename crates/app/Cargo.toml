@@ -31,8 +31,9 @@ serde_json = "1.0.154"
 # winit's window events tell when the window is brought to the front (sync on focus);
 # that access is "unstable" across Slint's minor versions, hence the pin.
 slint = { version = "~1.18", features = ["unstable-winit-030"] }
-# Already in the build through oo7: the desktop's notifications (D-Bus).
-zbus = { version = "6.3.0", default-features = false, features = ["tokio"] }
+# Already in the build through oo7: the desktop's notifications, and one copy of the
+# app at a time (D-Bus).
+zbus = { version = "6.3.0", default-features = false, features = ["tokio", "service"] }
 tokio = { version = "1.54.1", features = ["rt", "macros", "sync", "time"] }
 
 [build-dependencies]

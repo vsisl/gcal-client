@@ -5,6 +5,7 @@
 
 mod editor;
 mod gui;
+mod instance;
 mod pictures;
 mod vault;
 mod worker;
@@ -295,7 +296,11 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
+        // A copy that runs already shows its window instead.
+        [] if instance::activate_running() => return Ok(()),
         [] => return gui::run(false),
+        // Started at login while a copy runs: nothing to do.
+        ["--hidden"] if instance::is_running() => return Ok(()),
         ["--hidden"] => return gui::run(true),
         _ => {}
     }
