@@ -15,7 +15,7 @@ use gcal_core::recurrence::{
     single_instance, split_dates,
 };
 use gcal_core::reminders::{MAX_MINUTES, fire_times, popup_minutes};
-use gcal_core::schedule::{DayPart, ScheduleEntry, now_marker, schedule};
+use gcal_core::schedule::{DayPart, ScheduleEntry, now_marker, schedule, schedule_once};
 use gcal_core::search;
 use gcal_core::text::plain_text;
 use gcal_core::week::{WeekLayout, layout_days, local_day_start};
@@ -675,6 +675,31 @@ fn hour_label(hour: u32, twelve_hour: bool) -> String {
         hour => hour,
     };
     format!("{hour} {half}")
+}
+
+/// The occurrences of every series between two instants, for a search over years. A
+/// series gives at most a few thousand occurrences per expansion, so over four years a
+/// dense one would run out long before today; in windows of two months each has its
+/// own allowance. An occurrence across a window's edge comes from both, taken once.
+fn expand_in_windows<'a>(
+    series: &'a Series<usize, Event>,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    keep: impl Fn(&usize) -> bool + Copy,
+) -> Vec<gcal_core::recurrence::Instance<'a, usize>> {
+    let mut all = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut window = from;
+    while window < to {
+        let next = (window + Duration::days(60)).min(to);
+        for instance in series.expand(window, next, keep) {
+            if seen.insert((instance.key, instance.event.id.clone(), instance.start)) {
+                all.push(instance);
+            }
+        }
+        window = next;
+    }
+    all
 }
 
 /// The text of an event's notification: when, and where.
@@ -1822,9 +1847,12 @@ impl View {
             .single_events_for_range(from.timestamp() - 86_400, to.timestamp() + 86_400)?;
         // An instance's key is the position of its calendar in `calendars`.
         let index = loaded.calendar_index();
-        let mut instances = loaded
-            .series
-            .expand(from, to, |calendar| calendars[*calendar].shown);
+        let shown = |calendar: &usize| calendars[*calendar].shown;
+        let mut instances = if search.is_some() {
+            expand_in_windows(&loaded.series, from, to, shown)
+        } else {
+            loaded.series.expand(from, to, shown)
+        };
         instances.extend(singles.iter().filter_map(|e| {
             let calendar = *index.get(&(e.account_id, e.calendar_id.as_str()))?;
             let shown = calendars[calendar].shown;
@@ -1877,17 +1905,15 @@ impl View {
             event_color(instance.event, &calendars[instance.key].entry)
         };
 
-        let mut entries = if is_schedule {
+        let entries = if search.is_some() {
+            // A result is listed once, on its first day: an event lasting years would
+            // otherwise fill the list with a line for each of its days.
+            schedule_once(&spans, week_start, days, self.zone)
+        } else if is_schedule {
             schedule(&spans, week_start, days, self.zone)
         } else {
             Vec::new()
         };
-        if search.is_some() {
-            // A result is listed once, on its first day: an event lasting years would
-            // otherwise fill the list with a line for each of its days.
-            let mut seen = std::collections::HashSet::new();
-            entries.retain(|entry| seen.insert(entry.index));
-        }
         // The web's red line for the present moment, as a row of its own (`None`).
         let mut listed: Vec<Option<&ScheduleEntry>> = entries.iter().map(Some).collect();
         if is_schedule
@@ -4702,6 +4728,38 @@ mod tests {
             (date("2028-01-01"), 366)
         );
         assert_eq!(Span::Year.title(date("2026-11-18")), "2026");
+    }
+
+    #[test]
+    fn a_search_over_years_finds_todays_occurrence_of_an_hourly_series() {
+        let at = |text: &str| text.parse::<DateTime<Utc>>().unwrap();
+        let hourly = Event {
+            id: "h".into(),
+            start: Some(gcal_core::EventDateTime {
+                date_time: Some(at("2024-12-22T00:00:00Z")),
+                ..Default::default()
+            }),
+            end: Some(gcal_core::EventDateTime {
+                date_time: Some(at("2024-12-22T00:30:00Z")),
+                ..Default::default()
+            }),
+            recurrence: vec!["RRULE:FREQ=HOURLY".into()],
+            ..Event::default()
+        };
+        let series = Series::new(vec![(0usize, hourly)]);
+        let found = expand_in_windows(
+            &series,
+            at("2024-12-22T00:00:00Z"),
+            at("2028-12-22T00:00:00Z"),
+            |_| true,
+        );
+        let today = EventTime::Timed(at("2026-12-22T09:00:00Z"));
+        assert!(found.iter().any(|i| i.start == today));
+        // Each occurrence once, also at the windows' edges.
+        let mut starts: Vec<i64> = found.iter().map(|i| i.start.timestamp()).collect();
+        let count = starts.len();
+        starts.dedup();
+        assert_eq!(starts.len(), count);
     }
 
     #[test]

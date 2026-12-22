@@ -39,6 +39,27 @@ pub fn schedule(
     days: i64,
     zone: Tz,
 ) -> Vec<ScheduleEntry> {
+    listing(spans, first_day, days, zone, false)
+}
+
+/// As [`schedule`], but each instance once, on the first of the days it touches: for
+/// search results, where an event lasting years must not make a line for each day.
+pub fn schedule_once(
+    spans: &[(EventTime, EventTime)],
+    first_day: NaiveDate,
+    days: i64,
+    zone: Tz,
+) -> Vec<ScheduleEntry> {
+    listing(spans, first_day, days, zone, true)
+}
+
+fn listing(
+    spans: &[(EventTime, EventTime)],
+    first_day: NaiveDate,
+    days: i64,
+    zone: Tz,
+    once: bool,
+) -> Vec<ScheduleEntry> {
     // (day, all-day entries first, time of day it starts at, index) orders the list.
     let mut keyed = Vec::new();
     for (index, &(start, end)) in spans.iter().enumerate() {
@@ -64,7 +85,8 @@ pub fn schedule(
         };
         let from = (first - first_day).num_days();
         let to = (last - first_day).num_days();
-        for day in from.max(0)..=to.min(days - 1) {
+        let last = if once { from.max(0) } else { to.min(days - 1) };
+        for day in from.max(0)..=last.min(days - 1) {
             let part = match starts_at {
                 None => DayPart::AllDay,
                 Some(_) if from == to => DayPart::Whole,
@@ -204,6 +226,20 @@ mod tests {
         // Not among the days shown.
         assert_eq!(at("2026-11-23T11:00:00Z"), None);
         assert_eq!(at("2026-11-15T11:00:00Z"), None);
+    }
+
+    #[test]
+    fn once_lists_each_event_on_its_first_day_only() {
+        let first = "2026-11-16".parse().unwrap();
+        let spans = [
+            all_day("2026-11-10", "2030-01-01"),
+            timed("2026-11-17T21:00:00Z", "2026-11-19T09:00:00Z"),
+        ];
+        let entries: Vec<_> = schedule_once(&spans, first, 7, ZONE)
+            .into_iter()
+            .map(|e| (e.day, e.index, e.part))
+            .collect();
+        assert_eq!(entries, [(0, 0, DayPart::AllDay), (1, 1, DayPart::Starts)]);
     }
 
     #[test]
