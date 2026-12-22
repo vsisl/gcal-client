@@ -916,6 +916,7 @@ export component AppWindow inherits Window {
     in-out property <bool> options-confirm-delete;
     in property <[PaletteColor]> calendar-palette;
     callback calendar-only(int, string);
+    callback calendar-export(int, string);
     callback calendar-color(int, string, int);
     callback calendar-rename(int, string, string);
     callback calendar-delete(int, string);
@@ -4271,12 +4272,21 @@ export component AppWindow inherits Window {
 
                 HorizontalLayout {
                     alignment: start;
+                    spacing: 8px;
                     TextButton {
                         text: @tr("Display this only");
                         outlined: true;
                         clicked => {
                             root.calendar-only(root.options-row.account-id, root.options-row.calendar-id);
                             root.options-visible = false;
+                        }
+                    }
+                    TextButton {
+                        text: @tr("Export (.ics)");
+                        outlined: true;
+                        clicked => {
+                            root.options-visible = false;
+                            root.calendar-export(root.options-row.account-id, root.options-row.calendar-id);
                         }
                     }
                 }

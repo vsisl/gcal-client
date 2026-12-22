@@ -220,6 +220,9 @@ pub struct Event {
     pub original_start_time: Option<EventDateTime>,
     /// Its notifications; absent means the calendar's usual ones.
     pub reminders: Option<EventReminders>,
+    /// The identifier other calendar programs know the event by (iCalendar's UID).
+    #[serde(rename = "iCalUID")]
+    pub ical_uid: Option<String>,
 }
 
 /// An event's notifications: the calendar's usual ones, or its own.

@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration as StdDuration;
 
@@ -696,6 +697,40 @@ fn reminder_body(start: EventTime, end: EventTime, event: &Event, zone: Tz) -> S
         Some(location) => format!("{when}\n{location}"),
         None => when,
     }
+}
+
+/// A file name from a calendar's name, which may come from anyone: no folders, no
+/// hidden file, nothing a desktop treats specially, and not too long.
+fn file_stem(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || " -_()".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(60)
+        .collect();
+    let cleaned = cleaned.trim().trim_start_matches('_').to_owned();
+    if cleaned.is_empty() {
+        "calendar".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+/// `folder/stem.extension`, or with " (2)", " (3)"... if that file is there already:
+/// nothing the user has is overwritten.
+fn free_path(folder: &Path, stem: &str, extension: &str) -> PathBuf {
+    let mut path = folder.join(format!("{stem}.{extension}"));
+    let mut number = 2;
+    while path.exists() {
+        path = folder.join(format!("{stem} ({number}).{extension}"));
+        number += 1;
+    }
+    path
 }
 
 /// The hours beside the day columns in a second zone: what the clock there says at
@@ -2106,6 +2141,41 @@ impl View {
                 self.refresh();
             }
             Err(error) => self.show_error(&error.into()),
+        }
+    }
+
+    /// Writes one calendar as an iCalendar file into the Downloads folder and says
+    /// where it went.
+    fn export_calendar(&self, account: AccountId, calendar_id: &str) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let saved = (|| -> Result<PathBuf> {
+            let name = self
+                .loaded
+                .borrow()
+                .calendars
+                .iter()
+                .find(|c| c.account_id == account && c.entry.id == calendar_id)
+                .map(|c| c.entry.display_name().to_owned())
+                .unwrap_or_else(|| calendar_id.to_owned());
+            let events: Vec<Event> = self
+                .store
+                .calendar_events(account, calendar_id)?
+                .into_iter()
+                .map(|stored| stored.event)
+                .collect();
+            let text = gcal_core::ical::export(&name, &events, Utc::now());
+            let folder = dirs::download_dir()
+                .or_else(dirs::home_dir)
+                .ok_or_else(|| anyhow::anyhow!("there is no Downloads folder"))?;
+            let path = free_path(&folder, &file_stem(&name), "ics");
+            std::fs::write(&path, text)?;
+            Ok(path)
+        })();
+        match saved {
+            Ok(path) => {
+                ui.set_notice(format!("The calendar was saved to {}.", path.display()).into())
+            }
+            Err(error) => ui.set_notice(format!("The calendar was not saved: {error:#}.").into()),
         }
     }
 
@@ -4027,6 +4097,10 @@ pub fn run(hidden: bool) -> Result<()> {
             manage(account, CalendarChange::Delete { calendar_id });
         }
     });
+    ui.on_calendar_export({
+        let view = view.clone();
+        move |account, calendar_id| view.export_calendar(AccountId::from(account), &calendar_id)
+    });
     ui.on_calendar_only({
         let view = view.clone();
         move |account, calendar_id| view.show_only(AccountId::from(account), &calendar_id)
@@ -4420,6 +4494,22 @@ mod tests {
         assert_eq!(
             take_due(&mut reminders, at("2026-12-22T09:00:00Z")).len(),
             1
+        );
+    }
+
+    #[test]
+    fn a_calendars_name_becomes_a_safe_file_name() {
+        assert_eq!(file_stem("Team (work)"), "Team (work)");
+        assert_eq!(file_stem("../../.bashrc"), "bashrc");
+        assert_eq!(file_stem("a/b\\c"), "a_b_c");
+        assert_eq!(file_stem("..."), "calendar");
+        assert_eq!(file_stem(&"x".repeat(200)).len(), 60);
+        let folder = tempfile::tempdir().unwrap();
+        let first = free_path(folder.path(), "Team", "ics");
+        std::fs::write(&first, "").unwrap();
+        assert_eq!(
+            free_path(folder.path(), "Team", "ics"),
+            folder.path().join("Team (2).ics")
         );
     }
 

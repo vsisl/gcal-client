@@ -466,6 +466,19 @@ impl Store {
         )
     }
 
+    /// Every event of one calendar, series and their occurrences included.
+    pub fn calendar_events(
+        &self,
+        account: AccountId,
+        calendar_id: &str,
+    ) -> Result<Vec<StoredEvent>> {
+        self.query_events(
+            "SELECT account_id, calendar_id, json FROM events
+             WHERE account_id = ?1 AND calendar_id = ?2",
+            params![account, calendar_id],
+        )
+    }
+
     fn query_events(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<StoredEvent>> {
         let mut stmt = self.conn.prepare_cached(sql)?;
         let rows = stmt.query_map(params, |row| {
@@ -628,6 +641,37 @@ mod tests {
         let first = store.add_account("me@example.com").unwrap();
         assert_eq!(store.add_account("me@example.com").unwrap(), first);
         assert_eq!(store.accounts().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_calendars_events_are_listed_without_other_calendars() {
+        let (mut store, account) = store_with_calendar();
+        let list = [
+            json!({"id": "cal", "summary": "Cal"}),
+            json!({"id": "other"}),
+        ];
+        store
+            .apply_calendar_list(account, &list, Some("list-2"), true)
+            .unwrap();
+        let one = |id: &str| {
+            json!({"id": id, "status": "confirmed",
+                   "start": {"dateTime": "2026-11-16T09:00:00Z"},
+                   "end": {"dateTime": "2026-11-16T10:00:00Z"}})
+        };
+        store
+            .apply_events(account, "cal", &[one("a"), one("b")], None, true)
+            .unwrap();
+        store
+            .apply_events(account, "other", &[one("c")], None, true)
+            .unwrap();
+        let mut ids: Vec<String> = store
+            .calendar_events(account, "cal")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.event.id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["a", "b"]);
     }
 
     #[test]
