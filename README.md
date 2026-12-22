@@ -36,15 +36,16 @@ Homepage: <https://www.vaclavsisl.cz/projects/gcal-client>.
 | Google Meet links | ✅ |
 | Several notifications per event | ✅ |
 | Adding a colleague's or a public calendar to your list | ✅ |
-| Settings: theme, first day of the week, 12/24-hour clock, zoom | ✅ |
-| Works offline for viewing; syncs every five minutes | ✅ |
-| Notifications on the desktop, tray icon, running in the background | coming soon |
-| Picking dates and times from a small month and a list | coming soon |
+| Settings: theme, first day of the week, 12/24-hour clock (taken from your Google settings at first), secondary time zone, zoom | ✅ |
+| Works offline for viewing; syncs every five minutes and when the window comes to the front | ✅ |
+| Notifications on the desktop; tray icon, running in the background, starting at login | ✅ |
+| Picking dates and times from a small month and a list | ✅ |
+| Search | ✅ |
+| Creating, colouring, renaming and deleting your own calendars; exporting a calendar as .ics | ✅ |
 | Custom repeat rules | coming soon |
-| Search | coming soon |
 | Tasks, birthdays, out of office and other special entries | coming soon |
 | "Find a time" and rooms | coming soon |
-| Creating and sharing calendars; importing and exporting .ics files | coming soon |
+| Sharing calendars; importing .ics files | coming soon |
 
 [Propose further features](https://github.com/vsisl/gcal-client/issues/new?labels=enhancement&title=Feature%3A%20)
 
@@ -67,8 +68,8 @@ Homepage: <https://www.vaclavsisl.cz/projects/gcal-client>.
    itself), or make it executable and start it (with the name of the file you downloaded):
 
    ```sh
-   chmod +x gcal-client-0.1.0-x86_64.AppImage
-   ./gcal-client-0.1.0-x86_64.AppImage
+   chmod +x gcal-client-0.2.0-x86_64.AppImage
+   ./gcal-client-0.2.0-x86_64.AppImage
    ```
 
 It needs a 64-bit Linux desktop (Wayland or X11) with a keyring such as GNOME Keyring or
@@ -89,7 +90,8 @@ is alive.
 - **Look around:** the button at the top right lists the views; the small month, or
   `g` and a date, jumps to a day.
 - **Create:** click an empty time (or drag one out), click the strip above the hours or a
-  day in the month for an all-day event, or press `c`. "More options" opens the editor.
+  day in the month for an all-day event, or press `Shift+C` (`q` for an all-day one).
+  "More options" opens the editor; `c` opens it straight away.
 - **Change:** drag an event to move it, drag its lower edge to resize it, or open it and
   press `e` for the editor.
 - **Delete:** open the event and press `Delete`.
@@ -97,6 +99,13 @@ is alive.
   Two changes cannot be undone, and offer no "Undo": editing or moving "this and
   following events" of a repeating event, and deleting all events of a repeating event
   in which single ones had been changed or deleted before.
+- **Search:** `/` or "Search", then a word or two and `Enter`: events of every account,
+  two years back and ahead, found in the copy on this computer.
+- **Calendars:** the `⋮` beside a calendar shows only that one, sets its colour, exports
+  it as an .ics file into Downloads and, for your own calendars, renames or deletes it.
+  The `+` beside an account adds someone's calendar or creates a new one.
+- **Notifications** appear on the desktop while the app runs. In the settings it can keep
+  running in the tray when its window is closed, and start when you log in.
 - **Zoom** the day columns: `Ctrl` and the mouse wheel (or two fingers on a touchpad),
   `Ctrl +` / `Ctrl −`, pinch on a touch screen, or the buttons in the settings.
 
@@ -111,15 +120,17 @@ shows what it fetched last and lets you change nothing until the connection is b
 | `j` or `n` / `k` or `p` | Next / previous period |
 | `d` `w` `m` `x` `a` `y` (or `1`–`6`) | Day, week, month, a few days, schedule, year |
 | `g` | Go to a date |
-| `c` | Create an event |
+| `c` | Create an event (the editor) |
+| `Shift+C` / `q` | Create an event / an all-day event (the small card) |
 | `e` | Edit the open event |
-| `Delete` | Delete the open event |
-| `z` | Undo the last change |
-| `Ctrl+S` | Save in the editor |
+| `Delete` or `Backspace` | Delete the open event |
+| `z` or `Ctrl+Z` | Undo the last change |
+| `Ctrl+S` or `Ctrl+Enter` | Save in the editor |
+| `/` | Search |
 | `r` | Refresh |
 | `s` | Settings |
 | `Ctrl +` / `Ctrl −` / `Ctrl 0` | Zoom in / out / usual size |
-| `?` | Show this list |
+| `?` or `Ctrl+/` | Show this list |
 | `Esc` | Close whatever is open |
 
 ### Where things are kept
@@ -129,6 +140,7 @@ shows what it fetched last and lets you change nothing until the connection is b
 | Your own sign-in key, if you made one (needed by a build from source; a released AppImage uses it in place of its own) | `~/.config/gcal-client/client.toml` |
 | The accounts' sign-ins | The system keyring (GNOME Keyring, KWallet, ...), never a plain file |
 | A copy of your calendars, and the app's settings | `~/.local/share/gcal-client/cache.db` |
+| Starting at login, if you chose it | `~/.config/autostart/io.github.vsisl.gcal_client.desktop` |
 
 The app talks to Google and to nothing else: no statistics, no crash reports, no update
 checks. Removing an account in the app deletes its sign-in and its cached data.

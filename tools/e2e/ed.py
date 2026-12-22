@@ -35,7 +35,7 @@ if len(sys.argv) > 3 and sys.argv[3] == "clean":
     sys.exit(0)
 
 # 1. A new event through the quick card and "More options".
-key("c")
+key("C")
 for ch in "AT edit": key(ch)
 click("Button", "More options")
 type_into("Add location", "Room 1")

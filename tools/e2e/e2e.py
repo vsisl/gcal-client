@@ -29,7 +29,7 @@ if len(sys.argv) > 3 and sys.argv[3] == "reset":
 # 1 create
 key("m")  # the month shows events at any hour
 if not named("AT plain"):
-    key("c")
+    key("C")
     for ch in "AT plain": key(ch)
     key(ENTER)
 wait("create: event exists at Google", lambda: len(named("AT plain")) == 1 and named("AT plain")[0].get("id"))

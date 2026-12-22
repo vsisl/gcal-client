@@ -34,6 +34,15 @@ pub struct CalendarListEntry {
     pub default_reminders: Vec<Reminder>,
 }
 
+impl CalendarListEntry {
+    /// The calendar's colour as the web app draws it (see [`crate::colors`]).
+    pub fn display_color(&self) -> Option<&str> {
+        self.background_color
+            .as_deref()
+            .map(crate::colors::modern_calendar_color)
+    }
+}
+
 /// One notification before an event: how, and how many minutes ahead.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Reminder {
@@ -209,6 +218,21 @@ pub struct Event {
     pub recurring_event_id: Option<String>,
     /// On a changed or cancelled occurrence: when it would have started unchanged.
     pub original_start_time: Option<EventDateTime>,
+    /// Its notifications; absent means the calendar's usual ones.
+    pub reminders: Option<EventReminders>,
+    /// The identifier other calendar programs know the event by (iCalendar's UID).
+    #[serde(rename = "iCalUID")]
+    pub ical_uid: Option<String>,
+}
+
+/// An event's notifications: the calendar's usual ones, or its own.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventReminders {
+    #[serde(default)]
+    pub use_default: bool,
+    #[serde(default)]
+    pub overrides: Vec<Reminder>,
 }
 
 impl Event {

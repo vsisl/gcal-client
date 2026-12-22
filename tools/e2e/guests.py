@@ -43,7 +43,7 @@ def guests(name):
 time.sleep(4)
 key("m")
 # 1. A new event with a guest. Closing the question brings the editor back as it was.
-key("c")
+key("C")
 for ch in "AT guests": key(ch)
 click("Button", "More options")
 type_into(HINT, "nobody@example.com")

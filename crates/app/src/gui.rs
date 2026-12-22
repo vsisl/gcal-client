@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration as StdDuration;
 
@@ -13,7 +14,9 @@ use gcal_core::recurrence::{
     Series, end_series_before, occurrences_before, remaining_series, shift_weekdays,
     single_instance, split_dates,
 };
-use gcal_core::schedule::{DayPart, schedule};
+use gcal_core::reminders::{MAX_MINUTES, fire_times, popup_minutes};
+use gcal_core::schedule::{DayPart, ScheduleEntry, now_marker, schedule, schedule_once};
+use gcal_core::search;
 use gcal_core::text::plain_text;
 use gcal_core::week::{WeekLayout, layout_days, local_day_start};
 use gcal_core::{CalendarListEntry, Event, EventTime, ResponseStatus};
@@ -23,7 +26,7 @@ use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMo
 
 use crate::editor::{self, Form, Kept};
 use crate::open_store;
-use crate::worker::{self, Command, Deletion, Edit};
+use crate::worker::{self, CalendarChange, Command, Deletion, Edit};
 use tokio::sync::mpsc::UnboundedSender;
 
 slint::include_modules!();
@@ -33,6 +36,9 @@ slint::include_modules!();
 const SYNC_INTERVAL: StdDuration = StdDuration::from_secs(5 * 60);
 /// The setting that remembers which calendar the previous new event went to.
 /// How often to look for Google again while it cannot be reached.
+/// Bringing the window to the front fetches changes, but not more often than this:
+/// switching back and forth between windows is no reason to ask Google each time.
+const FOCUS_SYNC_GAP: StdDuration = StdDuration::from_secs(60);
 const OFFLINE_RETRY: StdDuration = StdDuration::from_secs(30);
 const NEW_EVENT_CALENDAR: &str = "new_event_calendar";
 /// Setting: light or dark, as the number the window uses (0 as the desktop, 1 light,
@@ -40,8 +46,15 @@ const NEW_EVENT_CALENDAR: &str = "new_event_calendar";
 const THEME: &str = "theme";
 /// Settings: the first day of the week (0 Monday to 6 Sunday), whether times are shown
 /// on the 12-hour clock (1) and the view that was open last (its place in `Span::ALL`).
-const WEEK_START: &str = "week_start";
-const TWELVE_HOUR: &str = "twelve_hour";
+pub(crate) const WEEK_START: &str = "week_start";
+pub(crate) const TWELVE_HOUR: &str = "twelve_hour";
+/// Set once the week start and clock were taken from the first account's settings
+/// at Google (`worker::seed_settings`).
+pub(crate) const SETTINGS_SEEDED: &str = "settings_seeded";
+/// Setting: the app goes on running in the tray when its window is closed.
+const KEEP_RUNNING: &str = "keep_running";
+/// Setting: the secondary time zone, by its IANA name; absent for none.
+const SECOND_ZONE: &str = "second_zone";
 const LAST_VIEW: &str = "last_view";
 /// Setting: how many days the custom view shows.
 const CUSTOM_DAYS: &str = "custom_days";
@@ -53,6 +66,12 @@ const UNDO_PERIOD: StdDuration = StdDuration::from_secs(10);
 const MINI_MONTH_DAYS: i64 = 42;
 /// How many days ahead the schedule view lists.
 const SCHEDULE_DAYS: i64 = 30;
+/// How far back and ahead a search looks, in days: a series repeating for ever must
+/// not be expanded without end.
+const SEARCH_REACH: i64 = 2 * 365;
+/// At most this many results, those nearest to today: a word found in every
+/// occurrence of many series would otherwise make a list of tens of thousands.
+const SEARCH_RESULTS: usize = 1000;
 /// Hour at the top of the grid when the window opens, like the web interface.
 const FIRST_VISIBLE_HOUR: i32 = 7;
 const FALLBACK_COLOR: Color = Color::from_rgb_u8(0x03, 0x9b, 0xe5);
@@ -92,7 +111,7 @@ fn event_color(event: &Event, calendar: &CalendarListEntry) -> Color {
         .as_deref()
         .and_then(|id| EVENT_COLORS.iter().find(|(known, _)| *known == id))
         .map(|(_, value)| rgb(*value))
-        .or_else(|| calendar.background_color.as_deref().and_then(parse_color))
+        .or_else(|| calendar.display_color().and_then(parse_color))
         .unwrap_or(FALLBACK_COLOR)
 }
 
@@ -106,6 +125,12 @@ fn text_color_on(background: Color) -> Color {
     } else {
         rgb(0xffffff)
     }
+}
+
+/// Whether the window coming to the front should fetch changes: when nothing was
+/// fetched for that reason yet, or the last time is `FOCUS_SYNC_GAP` ago.
+fn focus_sync_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|last| now.saturating_duration_since(last) >= FOCUS_SYNC_GAP)
 }
 
 /// The computer's time zone, or UTC when it cannot be determined.
@@ -219,6 +244,8 @@ struct Prefs {
     twelve_hour: bool,
     /// How many days the custom view shows: 2 to 7.
     custom_days: i64,
+    /// A second zone whose hours are shown beside the day columns, as on the web.
+    second_zone: Option<Tz>,
 }
 
 thread_local! {
@@ -231,6 +258,7 @@ thread_local! {
             week_start: 0,
             twelve_hour: false,
             custom_days: 4,
+            second_zone: None,
         })
     };
 }
@@ -283,10 +311,16 @@ impl Span {
     /// The week view snaps to the start of the week, the month view shows the whole weeks
     /// that cover the month, and the others begin on the day itself.
     fn range(self, anchor: NaiveDate) -> (NaiveDate, i64) {
+        self.range_extended(anchor, 0)
+    }
+
+    /// As `range`, with the schedule `pages` times `SCHEDULE_DAYS` longer: it grows as
+    /// the user scrolls to its end, like the web's, which has no end.
+    fn range_extended(self, anchor: NaiveDate, pages: i64) -> (NaiveDate, i64) {
         match self {
             Span::Day => (anchor, 1),
             Span::FourDays => (anchor, prefs().custom_days),
-            Span::Schedule => (anchor, SCHEDULE_DAYS),
+            Span::Schedule => (anchor, SCHEDULE_DAYS * (1 + pages)),
             Span::Week => (week_start_of(anchor), 7),
             Span::Year => {
                 let first = anchor.with_ordinal(1).unwrap_or(anchor);
@@ -627,6 +661,210 @@ fn clock_text(hour: u32, minute: u32, twelve_hour: bool) -> String {
     } else {
         format!("{hour}:{minute:02}{half}")
     }
+}
+
+/// An hour beside the day columns. The web writes the 12-hour clock there as "2 PM",
+/// unlike the "2pm" of an event's time.
+fn hour_label(hour: u32, twelve_hour: bool) -> String {
+    if !twelve_hour {
+        return clock_text(hour, 0, false);
+    }
+    let half = if hour < 12 { "AM" } else { "PM" };
+    let hour = match hour % 12 {
+        0 => 12,
+        hour => hour,
+    };
+    format!("{hour} {half}")
+}
+
+/// The most occurrences a search works out in all, so that series from strangers
+/// repeating every minute cannot make it run for long.
+const SEARCH_EXPANSION: usize = 50_000;
+
+/// The occurrences of every series between two instants, for a search over years. A
+/// series gives at most a few thousand occurrences per expansion, so over four years a
+/// dense one would run out long before today; in windows of two months each has its
+/// own allowance. The windows are taken outward from `around` (today's first, then
+/// one earlier and one later in turn) until `SEARCH_EXPANSION` occurrences are in
+/// hand, so the bound holds whatever the series and what is near today comes first.
+/// An occurrence across a window's edge comes from both, taken once.
+fn expand_in_windows<'a>(
+    series: &'a Series<usize, Event>,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    around: DateTime<Utc>,
+    keep: impl Fn(&usize) -> bool + Copy,
+) -> Vec<gcal_core::recurrence::Instance<'a, usize>> {
+    let width = Duration::days(60);
+    let around = around.clamp(from, to);
+    let mut windows = Vec::new();
+    let (mut earlier, mut later) = (around, around);
+    while earlier > from || later < to {
+        if later < to {
+            let next = (later + width).min(to);
+            windows.push((later, next));
+            later = next;
+        }
+        if earlier > from {
+            let previous = (earlier - width).max(from);
+            windows.push((previous, earlier));
+            earlier = previous;
+        }
+    }
+    let mut all = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (start, end) in windows {
+        if all.len() >= SEARCH_EXPANSION {
+            break;
+        }
+        for instance in series.expand(start, end, keep) {
+            if seen.insert((instance.key, instance.event.id.clone(), instance.start)) {
+                all.push(instance);
+            }
+        }
+    }
+    all
+}
+
+/// The text of an event's notification: when, and where.
+fn reminder_body(start: EventTime, end: EventTime, event: &Event, zone: Tz) -> String {
+    let when = match (start, end) {
+        (EventTime::Timed(start), EventTime::Timed(end)) => {
+            let day = start.with_timezone(&zone).date_naive();
+            let today = Utc::now().with_timezone(&zone).date_naive();
+            let range = format!("{} – {}", clock(start, zone), clock(end, zone));
+            if day == today {
+                range
+            } else {
+                format!("{}, {range}", day.format("%A %-d %B"))
+            }
+        }
+        (EventTime::AllDay(day), _) => format!("{}, all day", day.format("%A %-d %B")),
+        _ => String::new(),
+    };
+    match event.location.as_deref().filter(|l| !l.is_empty()) {
+        Some(location) => format!("{when}\n{location}"),
+        None => when,
+    }
+}
+
+/// The times the editor's list offers, every quarter of an hour: (what goes into the
+/// field, what the list says). For an end on the start's day (`after` the start's hour
+/// and minute) the list starts a quarter after the start and says how long the event
+/// would be, as the web's does.
+fn time_choices(after: Option<(u32, u32)>, twelve_hour: bool) -> Vec<(String, String)> {
+    let from = after.map_or(0, |(hour, minute)| hour * 60 + minute + 15);
+    (from..24 * 60)
+        .step_by(15)
+        .map(|minutes| {
+            let (hour, minute) = (minutes / 60, minutes % 60);
+            let value = format!("{hour}:{minute:02}");
+            let shown = clock_text(hour, minute, twelve_hour);
+            let label = match after {
+                Some((h, m)) => {
+                    let length = minutes - (h * 60 + m);
+                    let length = if length < 60 {
+                        format!("{length} mins")
+                    } else if length == 60 {
+                        "1 hr".to_owned()
+                    } else if length % 60 == 0 {
+                        format!("{} hrs", length / 60)
+                    } else {
+                        format!("{} hrs", f64::from(length) / 60.0)
+                    };
+                    format!("{shown} ({length})")
+                }
+                None => shown,
+            };
+            (value, label)
+        })
+        .collect()
+}
+
+/// A file name from a calendar's name, which may come from anyone: no folders, no
+/// hidden file, nothing a desktop treats specially, and not too long.
+fn file_stem(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || " -_()".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(60)
+        .collect();
+    let cleaned = cleaned.trim().trim_start_matches('_').to_owned();
+    if cleaned.is_empty() {
+        "calendar".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+/// Creates `folder/stem.extension`, or with " (2)", " (3)"... if that name is taken,
+/// and writes `content` into it. The file is made new, so nothing the user has is
+/// overwritten and no link is followed, even one made meanwhile; only its owner may
+/// read it, as it holds calendars.
+fn write_new_file(folder: &Path, stem: &str, extension: &str, content: &str) -> Result<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    for number in 1..1000 {
+        let name = if number == 1 {
+            format!("{stem}.{extension}")
+        } else {
+            format!("{stem} ({number}).{extension}")
+        };
+        let path = folder.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                file.write_all(content.as_bytes())?;
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    anyhow::bail!("every name for the file is taken in {}", folder.display())
+}
+
+/// The hours beside the day columns in a second zone: what the clock there says at
+/// each full hour of `day` on the computer's clock. The first is left empty, like the
+/// main column's.
+fn second_hour_labels(day: NaiveDate, local: Tz, second: Tz, twelve_hour: bool) -> Vec<String> {
+    (0..24)
+        .map(|hour| {
+            let Some(instant) = day
+                .and_hms_opt(hour, 0, 0)
+                .and_then(|time| time.and_local_timezone(local).earliest())
+            else {
+                return String::new();
+            };
+            if hour == 0 {
+                return String::new();
+            }
+            let there = instant.with_timezone(&second);
+            if there.minute() == 0 {
+                hour_label(there.hour(), twelve_hour)
+            } else {
+                clock_text(there.hour(), there.minute(), twelve_hour)
+            }
+        })
+        .collect()
+}
+
+/// The short name of a zone on `day` ("CET", "EST"), as above the hours on the web.
+fn zone_abbreviation(day: NaiveDate, zone: Tz) -> String {
+    day.and_hms_opt(12, 0, 0)
+        .and_then(|noon| noon.and_local_timezone(zone).earliest())
+        .map(|noon| noon.format("%Z").to_string())
+        .unwrap_or_default()
 }
 
 /// Makes `model` equal to `rows` while touching only the rows that differ. Replacing a
@@ -1279,6 +1517,64 @@ fn event_resource(title: &str, start: EventTime, end: EventTime, zone: Tz) -> se
     })
 }
 
+/// An event's notification still to come.
+#[derive(Debug, Clone, PartialEq)]
+struct Upcoming {
+    at: DateTime<Utc>,
+    /// Which notification of which occurrence of which event it is, to show it once.
+    key: String,
+    title: String,
+    body: String,
+}
+
+#[derive(Default)]
+struct Reminders {
+    /// When the app started: what fell before is not shown.
+    started: DateTime<Utc>,
+    /// The notifications shown, by `Upcoming::key`, with their time (to forget them a
+    /// day later). One that a late sync brings is still shown if it is current.
+    shown: HashMap<String, DateTime<Utc>>,
+    /// When `upcoming` was last worked out: it is done again when the cache changes and
+    /// every hour, for events coming into its reach.
+    built: Option<DateTime<Utc>>,
+    /// Sorted by time.
+    upcoming: Vec<Upcoming>,
+}
+
+/// A notification is shown only while it is current: after the computer slept for
+/// hours, those that fell meanwhile are not all shown at once.
+const REMINDER_LATENESS: i64 = 15;
+
+/// Whether a notification at `at` is still to be shown at `now`.
+fn reminder_wanted(
+    reminders: &Reminders,
+    key: &str,
+    at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> bool {
+    at > reminders.started
+        && now - at <= Duration::minutes(REMINDER_LATENESS)
+        && !reminders.shown.contains_key(key)
+}
+
+/// Takes the notifications due by `now` off `upcoming`, oldest first, leaving out those
+/// more than `REMINDER_LATENESS` minutes late or shown already, and remembers them.
+fn take_due(reminders: &mut Reminders, now: DateTime<Utc>) -> Vec<Upcoming> {
+    let split = reminders.upcoming.partition_point(|u| u.at <= now);
+    let due: Vec<Upcoming> = reminders.upcoming.drain(..split).collect();
+    let due: Vec<Upcoming> = due
+        .into_iter()
+        .filter(|u| reminder_wanted(reminders, &u.key, u.at, now))
+        .collect();
+    for reminder in &due {
+        reminders.shown.insert(reminder.key.clone(), reminder.at);
+    }
+    reminders
+        .shown
+        .retain(|_, at| now - *at < Duration::days(1));
+    due
+}
+
 struct View {
     ui: slint::Weak<AppWindow>,
     store: Store,
@@ -1291,6 +1587,23 @@ struct View {
     mini_month: Cell<NaiveDate>,
     mini_days: Rc<VecModel<MiniDay>>,
     span: Cell<Span>,
+    /// The words searched for, while search results are shown instead of the view.
+    search: RefCell<Option<Vec<String>>>,
+    /// The editor's small month: a day of the month it shows. And the times its list
+    /// offers, as they go into the field.
+    picker_month: Cell<NaiveDate>,
+    picker_times: RefCell<Vec<String>>,
+    picker_days: Rc<VecModel<MiniDay>>,
+    /// The date of each of `picker_days`, as drawn: what a click picks, whatever
+    /// changed in the settings since.
+    picker_dates: RefCell<Vec<NaiveDate>>,
+    /// The first row of the schedule's list on or after today.
+    schedule_today_row: Cell<i32>,
+    /// The notifications to show while the app runs (see `rebuild_reminders`).
+    reminders: RefCell<Reminders>,
+    /// How many more pages of days the schedule shows, after scrolling to its end.
+    /// Back to none when the user goes elsewhere.
+    schedule_pages: Cell<i64>,
     /// The date the day headers were last drawn for, to notice midnight passing.
     drawn_today: Cell<Option<NaiveDate>>,
     days: Rc<VecModel<DayHeader>>,
@@ -1345,7 +1658,15 @@ struct View {
 impl View {
     /// The first day shown and how many days are.
     fn range(&self) -> (NaiveDate, i64) {
-        self.span.get().range(self.anchor.get())
+        if self.search.borrow().is_some() {
+            return (
+                self.today() - Duration::days(SEARCH_REACH),
+                2 * SEARCH_REACH + 1,
+            );
+        }
+        self.span
+            .get()
+            .range_extended(self.anchor.get(), self.schedule_pages.get())
     }
 
     fn today(&self) -> NaiveDate {
@@ -1360,7 +1681,15 @@ impl View {
             week_start,
             twelve_hour,
             custom_days,
+            second_zone,
         } = prefs();
+        self.update_second_zone(&ui, self.range().0);
+        ui.set_second_zone_text(
+            second_zone
+                .map(|z| z.name().to_owned())
+                .unwrap_or_default()
+                .into(),
+        );
         ui.set_custom_days(custom_days as i32);
         ui.set_custom_days_choice(custom_days as i32 - 2);
         // 2026-11-16 is a Monday.
@@ -1377,7 +1706,7 @@ impl View {
                 if hour == 0 {
                     SharedString::new()
                 } else {
-                    clock_text(hour, 0, twelve_hour).into()
+                    hour_label(hour, twelve_hour).into()
                 }
             })
             .collect();
@@ -1418,6 +1747,7 @@ impl View {
                     ui.set_account_permissions(ModelRc::from(Rc::new(VecModel::from(rows))));
                 }
                 self.loaded.replace(loaded);
+                self.rebuild_reminders();
                 self.refresh();
             }
             Err(error) => self.show_error(&error),
@@ -1440,13 +1770,21 @@ impl View {
     }
 
     fn try_refresh(&self, ui: &AppWindow) -> Result<()> {
-        let span = self.span.get();
+        let search = self.search.borrow().clone();
+        ui.set_searching(search.is_some());
+        let chosen = self.span.get();
+        ui.set_view_index(Span::ALL.iter().position(|s| *s == chosen).unwrap_or(0) as i32);
+        // Search results are a schedule of what matched.
+        let span = if search.is_some() {
+            Span::Schedule
+        } else {
+            chosen
+        };
         let (week_start, days) = self.range();
         let is_month = span == Span::Month;
         let is_schedule = span == Span::Schedule;
         let is_year = span == Span::Year;
         let today = self.today();
-        ui.set_view_index(Span::ALL.iter().position(|s| *s == span).unwrap_or(0) as i32);
         self.drawn_today.set(Some(today));
         ui.set_period_title(span.title(self.anchor.get()).into());
         if is_month {
@@ -1455,6 +1793,7 @@ impl View {
             self.update_year(ui, today);
         } else if !is_schedule {
             ui.set_day_count(days as i32);
+            self.update_second_zone(ui, week_start);
             patch(
                 &self.days,
                 (0..days)
@@ -1485,6 +1824,8 @@ impl View {
                 color: FALLBACK_COLOR,
                 shown: true,
                 removable: false,
+                owned: false,
+                primary: false,
             });
             for calendar in calendars.iter().filter(|c| c.account_id == account.id) {
                 let entry = &calendar.entry;
@@ -1495,12 +1836,13 @@ impl View {
                     text: entry.display_name().into(),
                     email: account.email.as_str().into(),
                     color: entry
-                        .background_color
-                        .as_deref()
+                        .display_color()
                         .and_then(parse_color)
                         .unwrap_or(FALLBACK_COLOR),
                     shown: calendar.shown,
                     removable: can_leave_list(entry),
+                    owned: entry.access_role.as_deref() == Some("owner"),
+                    primary: entry.primary,
                 });
             }
         }
@@ -1518,14 +1860,23 @@ impl View {
             .single_events_for_range(from.timestamp() - 86_400, to.timestamp() + 86_400)?;
         // An instance's key is the position of its calendar in `calendars`.
         let index = loaded.calendar_index();
-        let mut instances = loaded
-            .series
-            .expand(from, to, |calendar| calendars[*calendar].shown);
+        let shown = |calendar: &usize| calendars[*calendar].shown;
+        let mut instances = if search.is_some() {
+            expand_in_windows(&loaded.series, from, to, Utc::now(), shown)
+        } else {
+            loaded.series.expand(from, to, shown)
+        };
         instances.extend(singles.iter().filter_map(|e| {
             let calendar = *index.get(&(e.account_id, e.calendar_id.as_str()))?;
             let shown = calendars[calendar].shown;
             single_instance(calendar, &e.event, from, to).filter(|_| shown)
         }));
+        if let Some(words) = &search {
+            instances.retain(|instance| search::matches(instance.event, words));
+            let now = Utc::now().timestamp();
+            instances.sort_by_key(|instance| (instance.start.timestamp() - now).abs());
+            instances.truncate(SEARCH_RESULTS);
+        }
         let spans: Vec<_> = instances.iter().map(|i| (i.start, i.end)).collect();
         // Only one of the views is on screen; the models of the others are emptied.
         let layout = if !span.has_columns() {
@@ -1567,19 +1918,55 @@ impl View {
             event_color(instance.event, &calendars[instance.key].entry)
         };
 
-        let entries = if is_schedule {
+        let entries = if search.is_some() {
+            // A result is listed once, on its first day: an event lasting years would
+            // otherwise fill the list with a line for each of its days.
+            schedule_once(&spans, week_start, days, self.zone)
+        } else if is_schedule {
             schedule(&spans, week_start, days, self.zone)
         } else {
             Vec::new()
         };
+        // The web's red line for the present moment, as a row of its own (`None`).
+        let mut listed: Vec<Option<&ScheduleEntry>> = entries.iter().map(Some).collect();
+        if is_schedule
+            && search.is_none()
+            && let Some(at) = now_marker(&entries, &spans, week_start, days, Utc::now(), self.zone)
+        {
+            listed.insert(at, None);
+        }
+        let today_index = (today - week_start).num_days() as i32;
+        let today_row = listed
+            .iter()
+            .position(|entry| entry.is_none_or(|entry| entry.day >= today_index))
+            .unwrap_or(listed.len());
+        self.schedule_today_row.set(today_row as i32);
         let mut previous_day = None;
         patch(
             &self.schedule,
-            entries
+            listed
                 .iter()
                 .map(|entry| {
+                    let Some(entry) = entry else {
+                        let first_of_day = previous_day.replace(today_index) != Some(today_index);
+                        return ScheduleRow {
+                            instance: -1,
+                            now: true,
+                            first_of_day,
+                            day_number: today.day().to_string().into(),
+                            day_name: today.format("%b, %a").to_string().to_uppercase().into(),
+                            today: true,
+                            ..ScheduleRow::default()
+                        };
+                    };
                     let day = week_start + Duration::days(i64::from(entry.day));
                     let first_of_day = previous_day.replace(entry.day) != Some(entry.day);
+                    // Results reach over years: the web names the year with each day.
+                    let day_name = if search.is_some() {
+                        day.format("%b %Y, %a")
+                    } else {
+                        day.format("%b, %a")
+                    };
                     let time = match (entry.part, spans[entry.index]) {
                         (DayPart::Whole, (EventTime::Timed(start), EventTime::Timed(end))) => {
                             format!("{} – {}", clock(start, self.zone), clock(end, self.zone))
@@ -1592,9 +1979,10 @@ impl View {
                     };
                     ScheduleRow {
                         instance: entry.index as i32,
+                        now: false,
                         first_of_day,
                         day_number: day.day().to_string().into(),
-                        day_name: day.format("%b, %a").to_string().to_uppercase().into(),
+                        day_name: day_name.to_string().to_uppercase().into(),
                         today: day == today,
                         time: time.into(),
                         title: title(entry.index),
@@ -1646,6 +2034,8 @@ impl View {
                         first_day: bar.first_day,
                         last_day: bar.last_day,
                         row: bar.row,
+                        continues_before: bar.continues_before,
+                        continues_after: bar.continues_after,
                         movable: movable(bar.index),
                         color,
                         text_color: text_color_on(color),
@@ -1674,6 +2064,7 @@ impl View {
                 if let Some(list) = day_lists.get_mut(entry.day as usize) {
                     list.push(ScheduleRow {
                         instance: entry.index as i32,
+                        now: false,
                         first_of_day: list.is_empty(),
                         day_number: day.day().to_string().into(),
                         day_name: day.format("%A").to_string().into(),
@@ -1732,6 +2123,8 @@ impl View {
                         last_day: chip.last_day,
                         row: chip.row,
                         filled: !chip.within_day,
+                        continues_before: chip.continues_before,
+                        continues_after: chip.continues_after,
                         color,
                         text_color: text_color_on(color),
                     }
@@ -1871,16 +2264,329 @@ impl View {
         }
     }
 
+    /// The secondary zone's hours and both zones' short names, as on `day`: the first
+    /// day shown, since the zones' difference changes with their clock changes.
+    fn update_second_zone(&self, ui: &AppWindow, day: NaiveDate) {
+        let Prefs {
+            twelve_hour,
+            second_zone,
+            ..
+        } = prefs();
+        let (hours, name) = match second_zone {
+            Some(second) => (
+                second_hour_labels(day, self.zone, second, twelve_hour),
+                zone_abbreviation(day, second),
+            ),
+            None => (Vec::new(), String::new()),
+        };
+        let hours: Vec<SharedString> = hours.into_iter().map(SharedString::from).collect();
+        if ui.get_second_hour_labels().iter().ne(hours.iter().cloned()) {
+            ui.set_second_hour_labels(ModelRc::from(Rc::new(VecModel::from(hours))));
+        }
+        ui.set_second_zone_label(name.into());
+        ui.set_zone_label(zone_abbreviation(day, self.zone).into());
+    }
+
+    /// Opens the editor's small month (field 1: start date, 2: end date) or its list of
+    /// times (3: start, 4: end), from what the field holds.
+    fn open_picker(&self, field: i32) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let form = ui.get_editor();
+        let date_of = |text: &str| NaiveDate::parse_from_str(text.trim(), "%Y-%m-%d").ok();
+        match field {
+            1 | 2 => {
+                let text = if field == 1 {
+                    &form.start_date
+                } else {
+                    &form.end_date
+                };
+                let day = date_of(text).unwrap_or_else(|| self.today());
+                self.picker_month.set(shown_dates(day));
+                self.update_picker(&ui);
+            }
+            3 | 4 => {
+                let time_of = |text: &str| {
+                    chrono::NaiveTime::parse_from_str(text.trim(), "%H:%M")
+                        .ok()
+                        .map(|t| (t.hour(), t.minute()))
+                };
+                // An end on the start's day lists the times after the start.
+                let after = (field == 4 && date_of(&form.start_date) == date_of(&form.end_date))
+                    .then(|| time_of(&form.start_time))
+                    .flatten();
+                let choices = time_choices(after, prefs().twelve_hour);
+                let labels: Vec<SharedString> =
+                    choices.iter().map(|(_, label)| label.into()).collect();
+                self.picker_times
+                    .replace(choices.into_iter().map(|(value, _)| value).collect());
+                ui.set_picker_times(ModelRc::from(Rc::new(VecModel::from(labels))));
+                // Scrolled so that the time in the field is in sight.
+                let current = if field == 3 {
+                    &form.start_time
+                } else {
+                    &form.end_time
+                };
+                let at = self
+                    .picker_times
+                    .borrow()
+                    .iter()
+                    .position(|value| value == current.trim())
+                    .unwrap_or(0);
+                ui.set_picker_time_row(at as i32);
+            }
+            _ => return,
+        }
+        ui.set_picker(field);
+    }
+
+    fn update_picker(&self, ui: &AppWindow) {
+        let month = self.picker_month.get();
+        let (first, _) = Span::Month.range(month);
+        let today = self.today();
+        ui.set_picker_title(month.format("%B %Y").to_string().into());
+        let dates: Vec<NaiveDate> = (0..MINI_MONTH_DAYS)
+            .map(|offset| first + Duration::days(offset))
+            .collect();
+        patch(
+            &self.picker_days,
+            dates
+                .iter()
+                .map(|&day| MiniDay {
+                    label: day.day().to_string().into(),
+                    today: day == today,
+                    dim: day.month() != month.month(),
+                    shown: false,
+                })
+                .collect(),
+        );
+        self.picker_dates.replace(dates);
+    }
+
+    /// A day or time was chosen in the editor's picker: it goes into the field, and a
+    /// new start moves the end along, as typing does.
+    fn picked(&self, index: i32) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let field = ui.get_picker();
+        let mut form = ui.get_editor();
+        let text: SharedString = match field {
+            1 | 2 => match self.picker_dates.borrow().get(index.max(0) as usize) {
+                Some(day) => day.format("%Y-%m-%d").to_string().into(),
+                None => return,
+            },
+            _ => match self.picker_times.borrow().get(index.max(0) as usize) {
+                Some(value) => value.into(),
+                None => return,
+            },
+        };
+        match field {
+            1 => form = self.start_edited(form.clone(), &text, &form.start_time.clone()),
+            3 => form = self.start_edited(form.clone(), &form.start_date.clone(), &text),
+            2 => {
+                form.end_date = text;
+                self.length_edited(&form);
+            }
+            4 => {
+                form.end_time = text;
+                self.length_edited(&form);
+            }
+            _ => return,
+        }
+        ui.set_editor(form);
+        ui.set_picker(0);
+    }
+
+    /// Writes one calendar as an iCalendar file into the Downloads folder and says
+    /// where it went.
+    fn export_calendar(&self, account: AccountId, calendar_id: &str) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let saved = (|| -> Result<PathBuf> {
+            let name = self
+                .loaded
+                .borrow()
+                .calendars
+                .iter()
+                .find(|c| c.account_id == account && c.entry.id == calendar_id)
+                .map(|c| c.entry.display_name().to_owned())
+                .unwrap_or_else(|| calendar_id.to_owned());
+            let events: Vec<Event> = self
+                .store
+                .calendar_events(account, calendar_id)?
+                .into_iter()
+                .map(|stored| stored.event)
+                .collect();
+            let text = gcal_core::ical::export(&name, &events, Utc::now());
+            let folder = dirs::download_dir()
+                .or_else(dirs::home_dir)
+                .ok_or_else(|| anyhow::anyhow!("there is no Downloads folder"))?;
+            write_new_file(&folder, &file_stem(&name), "ics", &text)
+        })();
+        match saved {
+            Ok(path) => {
+                ui.set_notice(format!("The calendar was saved to {}.", path.display()).into())
+            }
+            Err(error) => ui.set_notice(format!("The calendar was not saved: {error:#}.").into()),
+        }
+    }
+
+    /// Shows one calendar and hides every other, as the web's "Display this only".
+    fn show_only(&self, account: AccountId, calendar_id: &str) {
+        let mut loaded = self.loaded.borrow_mut();
+        for calendar in loaded.calendars.iter_mut() {
+            let shown = calendar.account_id == account && calendar.entry.id == calendar_id;
+            if calendar.shown != shown {
+                if let Err(error) =
+                    self.store
+                        .set_calendar_shown(calendar.account_id, &calendar.entry.id, shown)
+                {
+                    drop(loaded);
+                    return self.show_error(&error.into());
+                }
+                calendar.shown = shown;
+            }
+        }
+        drop(loaded);
+        self.refresh();
+    }
+
     fn show(&self, anchor: NaiveDate) {
         let anchor = shown_dates(anchor);
         self.anchor.set(anchor);
         self.mini_month.set(anchor);
+        self.schedule_pages.set(0);
+        self.end_search();
         self.refresh();
+    }
+
+    /// Works out the notifications of the coming four weeks (Google's longest lead) for
+    /// every calendar, shown in the window or not, as Google's own apps do.
+    fn rebuild_reminders(&self) {
+        let now = Utc::now();
+        let loaded = self.loaded.borrow();
+        let calendars = &loaded.calendars;
+        let from = now - Duration::days(1);
+        let to = now + Duration::minutes(MAX_MINUTES) + Duration::days(1);
+        let Ok(singles) = self
+            .store
+            .single_events_for_range(from.timestamp(), to.timestamp())
+        else {
+            return;
+        };
+        let index = loaded.calendar_index();
+        let mut instances = loaded.series.expand(from, to, |_| true);
+        instances.extend(singles.iter().filter_map(|e| {
+            let calendar = *index.get(&(e.account_id, e.calendar_id.as_str()))?;
+            single_instance(calendar, &e.event, from, to)
+        }));
+        let mut reminders = self.reminders.borrow_mut();
+        let mut upcoming = Vec::new();
+        for instance in &instances {
+            let calendar = &calendars[instance.key];
+            let minutes = popup_minutes(instance.event, &calendar.entry.default_reminders);
+            for at in fire_times(instance.start, &minutes, self.zone) {
+                let key = format!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    calendar.account_id,
+                    calendar.entry.id,
+                    instance.event.id,
+                    instance.start.timestamp(),
+                    at.timestamp()
+                );
+                if reminder_wanted(&reminders, &key, at, now) {
+                    upcoming.push(Upcoming {
+                        at,
+                        key,
+                        title: instance
+                            .event
+                            .summary
+                            .clone()
+                            .filter(|t| !t.is_empty())
+                            .unwrap_or_else(|| "(No title)".to_owned()),
+                        body: reminder_body(
+                            instance.start,
+                            instance.end,
+                            instance.event,
+                            self.zone,
+                        ),
+                    });
+                }
+            }
+        }
+        upcoming.sort_by_key(|u| u.at);
+        upcoming.dedup();
+        reminders.upcoming = upcoming;
+        reminders.built = Some(now);
+    }
+
+    /// Shows the notifications that are due. Called every few seconds.
+    fn fire_reminders(&self) {
+        let now = Utc::now();
+        let stale = self
+            .reminders
+            .borrow()
+            .built
+            .is_none_or(|built| now - built >= Duration::hours(1));
+        if stale {
+            self.rebuild_reminders();
+        }
+        let due = take_due(&mut self.reminders.borrow_mut(), now);
+        for reminder in due {
+            let _ = self.commands.send(Command::Notify {
+                title: reminder.title,
+                body: reminder.body,
+            });
+        }
+    }
+
+    /// Shows the events that contain every word of `query`, or ends the search if
+    /// nothing was typed.
+    fn run_search(&self, query: &str) {
+        let words = search::words(query);
+        if words.is_empty() {
+            self.end_search();
+        } else {
+            self.search.replace(Some(words));
+        }
+        self.refresh();
+        if let Some(ui) = self.ui.upgrade() {
+            // The list starts at today, as the web's does; earlier results are above.
+            ui.invoke_scroll_schedule_to_row(self.schedule_today_row.get());
+        }
+    }
+
+    /// Back to the view from search results.
+    fn end_search(&self) {
+        self.search.replace(None);
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_search_open(false);
+            ui.set_searching(false);
+        }
+    }
+
+    /// Reads the settings kept in the cache and shows them.
+    fn load_prefs(&self) {
+        let number =
+            |key: &str| -> Option<u32> { self.store.setting(key).ok().flatten()?.parse().ok() };
+        PREFS.set(Prefs {
+            week_start: number(WEEK_START).filter(|day| *day < 7).unwrap_or(0),
+            twelve_hour: number(TWELVE_HOUR) == Some(1),
+            custom_days: number(CUSTOM_DAYS)
+                .filter(|days| (2..=7).contains(days))
+                .map_or(4, i64::from),
+            second_zone: self
+                .store
+                .setting(SECOND_ZONE)
+                .ok()
+                .flatten()
+                .and_then(|name| name.parse().ok()),
+        });
+        self.apply_prefs();
     }
 
     /// Changes the view and remembers it: the app opens on the view it was closed with.
     fn set_span(&self, span: Span) {
         self.span.set(span);
+        self.schedule_pages.set(0);
+        self.end_search();
         if let Some(index) = Span::ALL.iter().position(|s| *s == span) {
             let _ = self.store.set_setting(LAST_VIEW, &index.to_string());
         }
@@ -1893,7 +2599,7 @@ impl View {
         let (shown_first, shown_days) = self.range();
         let today = self.today();
         // Marking every day of a month or of the schedule would say nothing.
-        let marks_range = self.span.get().has_columns();
+        let marks_range = self.span.get().has_columns() && self.search.borrow().is_none();
         ui.set_mini_title(month.format("%B %Y").to_string().into());
         patch(
             &self.mini_days,
@@ -2195,7 +2901,7 @@ impl View {
             .calendars
             .iter()
             .find(|c| c.account_id == target.account && c.entry.id == target.calendar_id)
-            .and_then(|c| c.entry.background_color.as_deref().and_then(parse_color))
+            .and_then(|c| c.entry.display_color().and_then(parse_color))
             .unwrap_or(FALLBACK_COLOR)
     }
 
@@ -2289,6 +2995,7 @@ impl View {
         target: Option<Target>,
         calendar_color: Color,
     ) {
+        ui.set_picker(0);
         let colors: Vec<Color> = std::iter::once(calendar_color)
             .chain(EVENT_COLORS.iter().map(|(_, value)| rgb(*value)))
             .collect();
@@ -2969,8 +3676,7 @@ impl View {
                 account: emails.get(&c.account_id).copied().unwrap_or("").into(),
                 color: c
                     .entry
-                    .background_color
-                    .as_deref()
+                    .display_color()
                     .and_then(parse_color)
                     .unwrap_or(FALLBACK_COLOR),
             })
@@ -3084,10 +3790,13 @@ impl View {
 
 /// The app's name for the desktop: by it a window is matched with the launcher's
 /// entry and icon (`packaging/`, where the files carry the same name).
-const APP_ID: &str = "io.github.vsisl.gcal_client";
+pub(crate) const APP_ID: &str = "io.github.vsisl.gcal_client";
 
-pub fn run() -> Result<()> {
+/// Runs the window. `hidden`: started at login, so only the tray icon appears, if the
+/// app is set to keep running; otherwise the window opens as usual.
+pub fn run(hidden: bool) -> Result<()> {
     let ui = AppWindow::new()?;
+    ui.set_app_version(env!("CARGO_PKG_VERSION").into());
     // After the first window is made (before it, Slint has no platform to tell and
     // answers with an error) and before it is shown. A desktop that does not take the
     // name is no reason to stop.
@@ -3095,7 +3804,16 @@ pub fn run() -> Result<()> {
         eprintln!("The desktop was not told the app's name: {error}");
     }
     let zone = local_zone();
-    let commands = worker::spawn(ui.as_weak());
+    let (commands, claim) = worker::spawn(ui.as_weak());
+    // Another copy that got the app's name first shows its window instead; this one
+    // ends before showing anything. No answer in time counts as being alone.
+    if !claim
+        .recv_timeout(StdDuration::from_secs(5))
+        .unwrap_or(true)
+    {
+        crate::instance::activate_running();
+        return Ok(());
+    }
     let view = Rc::new(View {
         ui: ui.as_weak(),
         store: open_store()?,
@@ -3105,6 +3823,18 @@ pub fn run() -> Result<()> {
         mini_month: Cell::new(Utc::now().with_timezone(&zone).date_naive()),
         mini_days: Rc::default(),
         span: Cell::new(Span::Week),
+        schedule_pages: Cell::new(0),
+        search: RefCell::default(),
+        schedule_today_row: Cell::new(0),
+        picker_month: Cell::new(Utc::now().with_timezone(&zone).date_naive()),
+        picker_times: RefCell::default(),
+        picker_days: Rc::default(),
+        picker_dates: RefCell::default(),
+        reminders: RefCell::new(Reminders {
+            // Nothing that fell before the app started is shown.
+            started: Utc::now(),
+            ..Reminders::default()
+        }),
         drawn_today: Cell::new(None),
         days: Rc::default(),
         timed: Rc::default(),
@@ -3160,14 +3890,14 @@ pub fn run() -> Result<()> {
     ui.set_sidebar(ModelRc::from(view.sidebar.clone()));
     let number =
         |key: &str| -> Option<u32> { view.store.setting(key).ok().flatten()?.parse().ok() };
-    PREFS.set(Prefs {
-        week_start: number(WEEK_START).filter(|day| *day < 7).unwrap_or(0),
-        twelve_hour: number(TWELVE_HOUR) == Some(1),
-        custom_days: number(CUSTOM_DAYS)
-            .filter(|days| (2..=7).contains(days))
-            .map_or(4, i64::from),
+    view.load_prefs();
+    ui.on_prefs_changed({
+        let view = view.clone();
+        move || {
+            view.load_prefs();
+            view.refresh();
+        }
     });
-    view.apply_prefs();
     if let Some(span) = number(LAST_VIEW).and_then(|index| Span::ALL.get(index as usize)) {
         view.span.set(*span);
     }
@@ -3345,6 +4075,30 @@ pub fn run() -> Result<()> {
             }
         }
     });
+    ui.set_picker_days(ModelRc::from(view.picker_days.clone()));
+    ui.on_picker_open({
+        let view = view.clone();
+        move |field| view.open_picker(field)
+    });
+    ui.on_picker_page({
+        let view = view.clone();
+        move |direction| {
+            let month = view.picker_month.get();
+            let moved = if direction < 0 {
+                month.checked_sub_months(Months::new(1))
+            } else {
+                month.checked_add_months(Months::new(1))
+            };
+            view.picker_month.set(shown_dates(moved.unwrap_or(month)));
+            if let Some(ui) = view.ui.upgrade() {
+                view.update_picker(&ui);
+            }
+        }
+    });
+    ui.on_picker_choose({
+        let view = view.clone();
+        move |index| view.picked(index)
+    });
     ui.on_editor_start_edited({
         let view = view.clone();
         move |before, date, time| view.start_edited(before, &date, &time)
@@ -3432,6 +4186,37 @@ pub fn run() -> Result<()> {
                 None => ui.set_goto_error(
                     "That is not a date this understands. Try 17.11.2026 or 2026-11-17.".into(),
                 ),
+            }
+        }
+    });
+    ui.on_search({
+        let view = view.clone();
+        move |text| view.run_search(&text)
+    });
+    ui.on_search_closed({
+        let view = view.clone();
+        move || {
+            view.end_search();
+            view.refresh();
+        }
+    });
+    ui.on_schedule_end_reached({
+        let view = view.clone();
+        move || {
+            // A bound, so that a stuck scroll cannot make the list grow for ever:
+            // about two years.
+            if view.span.get() != Span::Schedule || view.search.borrow().is_some() {
+                return;
+            }
+            // Pages without events add no rows and give nothing more to scroll to:
+            // the next is taken at once, until something new is listed.
+            let before = view.schedule.row_count();
+            while view.schedule_pages.get() < 24 {
+                view.schedule_pages.set(view.schedule_pages.get() + 1);
+                view.refresh();
+                if view.schedule.row_count() > before {
+                    break;
+                }
             }
         }
     });
@@ -3553,6 +4338,79 @@ pub fn run() -> Result<()> {
         let view = view.clone();
         move |text, account| view.suggest_owners(&text, AccountId::from(account))
     });
+    ui.set_calendar_palette(ModelRc::from(Rc::new(VecModel::from(
+        gcal_core::colors::calendar_palette()
+            .map(|(id, color, name)| PaletteColor {
+                id: id as i32,
+                color: parse_color(color).unwrap_or(FALLBACK_COLOR),
+                name: name.into(),
+            })
+            .collect::<Vec<_>>(),
+    ))));
+    let manage = {
+        let commands = commands.clone();
+        let ui = ui.as_weak();
+        move |account: i32, change: CalendarChange| {
+            // Offline the app is view-only: nothing is kept to be sent later.
+            if ui.upgrade().is_none_or(|ui| ui.get_offline()) {
+                return;
+            }
+            let _ = commands.send(Command::ManageCalendar {
+                account: AccountId::from(account),
+                change,
+            });
+        }
+    };
+    ui.on_create_calendar({
+        let manage = manage.clone();
+        move |account, name| {
+            let name = name.trim().to_owned();
+            if !name.is_empty() {
+                manage(account, CalendarChange::Create { name });
+            }
+        }
+    });
+    ui.on_calendar_rename({
+        let manage = manage.clone();
+        move |account, calendar_id, name| {
+            let name = name.trim().to_owned();
+            if !name.is_empty() {
+                let calendar_id = calendar_id.into();
+                manage(account, CalendarChange::Rename { calendar_id, name });
+            }
+        }
+    });
+    ui.on_calendar_color({
+        let manage = manage.clone();
+        move |account, calendar_id, color_id| {
+            if (1..=24).contains(&color_id) {
+                let calendar_id = calendar_id.into();
+                let color_id = color_id as u32;
+                manage(
+                    account,
+                    CalendarChange::Color {
+                        calendar_id,
+                        color_id,
+                    },
+                );
+            }
+        }
+    });
+    ui.on_calendar_delete({
+        let manage = manage.clone();
+        move |account, calendar_id| {
+            let calendar_id = calendar_id.into();
+            manage(account, CalendarChange::Delete { calendar_id });
+        }
+    });
+    ui.on_calendar_export({
+        let view = view.clone();
+        move |account, calendar_id| view.export_calendar(AccountId::from(account), &calendar_id)
+    });
+    ui.on_calendar_only({
+        let view = view.clone();
+        move |account, calendar_id| view.show_only(AccountId::from(account), &calendar_id)
+    });
     ui.on_subscribe_calendar({
         let commands = commands.clone();
         let view = view.clone();
@@ -3601,6 +4459,13 @@ pub fn run() -> Result<()> {
         }
     });
 
+    // Notifications, within a few seconds of their time.
+    let reminder_timer = Timer::default();
+    reminder_timer.start(TimerMode::Repeated, StdDuration::from_secs(5), {
+        let view = view.clone();
+        move || view.fire_reminders()
+    });
+
     // Without a connection, look for one more often than the usual sync does.
     let retry_timer = Timer::default();
     retry_timer.start(TimerMode::Repeated, OFFLINE_RETRY, {
@@ -3621,17 +4486,114 @@ pub fn run() -> Result<()> {
         }
     });
 
+    // The web fetches changes when its tab comes back to the front; so does the window.
+    let no_sync = cfg!(feature = "ui-testing") && std::env::var_os("GCAL_UITEST_NO_SYNC").is_some();
+    {
+        use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+        let commands = commands.clone();
+        let mut last = None;
+        ui.window().on_winit_window_event(move |_, event| {
+            if matches!(event, WindowEvent::Focused(true)) && !no_sync {
+                let now = std::time::Instant::now();
+                if focus_sync_due(last, now) {
+                    last = Some(now);
+                    let _ = commands.send(Command::SyncAll);
+                }
+            }
+            EventResult::Propagate
+        });
+    }
+
     view.reload();
     ui.invoke_scroll_to_hour(FIRST_VISIBLE_HOUR);
     // Show what is cached at once, and fetch changes in the background. A test build
     // can be told not to (GCAL_UITEST_NO_SYNC), for screenshots of made-up data
     // (tools/demo), whose accounts are signed in nowhere: the window then opens without
     // a complaint about that.
-    if !(cfg!(feature = "ui-testing") && std::env::var_os("GCAL_UITEST_NO_SYNC").is_some()) {
+    if !no_sync {
         let _ = commands.send(Command::SyncAll);
     }
 
-    ui.run()?;
+    // The tray keeps the app running once the window is closed; without it, closing
+    // the window ends the app.
+    let keep_running = view.store.setting(KEEP_RUNNING).ok().flatten().as_deref() == Some("1");
+    let tray = Tray::new()?;
+    if keep_running {
+        tray.show()?;
+    }
+    ui.set_keep_running(keep_running);
+    tray.on_open_window({
+        let ui = ui.as_weak();
+        move || {
+            if let Some(ui) = ui.upgrade() {
+                let _ = ui.show();
+            }
+        }
+    });
+    tray.on_quit_app(|| {
+        let _ = slint::quit_event_loop();
+    });
+    ui.on_second_zone_chosen({
+        let view = view.clone();
+        move |text| {
+            let Some(ui) = view.ui.upgrade() else { return };
+            let text = text.trim();
+            let zone = if text.is_empty() {
+                None
+            } else {
+                match text.parse::<Tz>() {
+                    Ok(zone) => Some(zone),
+                    Err(_) => {
+                        ui.set_second_zone_error(
+                            "No such time zone. Write it as Region/City, such as \
+                             America/New_York."
+                                .into(),
+                        );
+                        return;
+                    }
+                }
+            };
+            ui.set_second_zone_error(SharedString::new());
+            let _ = view
+                .store
+                .set_setting(SECOND_ZONE, zone.map_or("", |z| z.name()));
+            PREFS.set(Prefs {
+                second_zone: zone,
+                ..prefs()
+            });
+            view.apply_prefs();
+        }
+    });
+    ui.on_keep_running_chosen({
+        let tray = tray.as_weak();
+        let view = view.clone();
+        move |on| {
+            let _ = view
+                .store
+                .set_setting(KEEP_RUNNING, if on { "1" } else { "0" });
+            if let Some(tray) = tray.upgrade() {
+                let _ = if on { tray.show() } else { tray.hide() };
+            }
+        }
+    });
+
+    ui.set_start_at_login(crate::autostart::enabled());
+    ui.on_start_at_login_chosen({
+        let view = view.clone();
+        move |on| {
+            if let Err(error) = crate::autostart::set(on) {
+                view.show_error(&error.context("starting at login could not be set"));
+                if let Some(ui) = view.ui.upgrade() {
+                    ui.set_start_at_login(crate::autostart::enabled());
+                }
+            }
+        }
+    });
+
+    if !(hidden && keep_running) {
+        ui.show()?;
+    }
+    slint::run_event_loop()?;
     Ok(())
 }
 
@@ -3747,6 +4709,10 @@ mod tests {
         assert_eq!(clock_text(14, 0, true), "2pm");
         assert_eq!(clock_text(0, 30, true), "12:30am");
         assert_eq!(clock_text(12, 0, true), "12pm");
+        assert_eq!(hour_label(13, true), "1 PM");
+        assert_eq!(hour_label(0, true), "12 AM");
+        assert_eq!(hour_label(12, true), "12 PM");
+        assert_eq!(hour_label(13, false), "13:00");
     }
 
     #[test]
@@ -3807,6 +4773,169 @@ mod tests {
     }
 
     #[test]
+    fn a_search_over_years_finds_todays_occurrence_of_an_hourly_series() {
+        let at = |text: &str| text.parse::<DateTime<Utc>>().unwrap();
+        let hourly = Event {
+            id: "h".into(),
+            start: Some(gcal_core::EventDateTime {
+                date_time: Some(at("2024-12-22T00:00:00Z")),
+                ..Default::default()
+            }),
+            end: Some(gcal_core::EventDateTime {
+                date_time: Some(at("2024-12-22T00:30:00Z")),
+                ..Default::default()
+            }),
+            recurrence: vec!["RRULE:FREQ=HOURLY".into()],
+            ..Event::default()
+        };
+        let series = Series::new(vec![(0usize, hourly)]);
+        let found = expand_in_windows(
+            &series,
+            at("2024-12-22T00:00:00Z"),
+            at("2028-12-22T00:00:00Z"),
+            at("2026-12-22T09:30:00Z"),
+            |_| true,
+        );
+        // Bounded in all, near today first.
+        assert!(found.len() <= SEARCH_EXPANSION + 5000);
+        let today = EventTime::Timed(at("2026-12-22T09:00:00Z"));
+        assert!(found.iter().any(|i| i.start == today));
+        // Each occurrence once, also at the windows' edges.
+        let mut starts: Vec<i64> = found.iter().map(|i| i.start.timestamp()).collect();
+        let count = starts.len();
+        starts.dedup();
+        assert_eq!(starts.len(), count);
+    }
+
+    #[test]
+    fn due_notifications_are_shown_once_and_late_ones_dropped() {
+        let at = |text: &str| text.parse::<DateTime<Utc>>().unwrap();
+        let upcoming = |time: &str, title: &str| Upcoming {
+            at: at(time),
+            key: title.into(),
+            title: title.into(),
+            body: String::new(),
+        };
+        let mut reminders = Reminders {
+            started: at("2026-12-22T07:00:00Z"),
+            upcoming: vec![
+                upcoming("2026-12-22T06:59:00Z", "before the start"),
+                upcoming("2026-12-22T07:30:00Z", "long ago"),
+                upcoming("2026-12-22T08:50:00Z", "just now"),
+                upcoming("2026-12-22T09:00:00Z", "to come"),
+            ],
+            ..Reminders::default()
+        };
+        let titles = |due: Vec<Upcoming>| due.into_iter().map(|u| u.title).collect::<Vec<_>>();
+        assert_eq!(
+            titles(take_due(&mut reminders, at("2026-12-22T08:55:00Z"))),
+            ["just now"]
+        );
+        assert_eq!(reminders.upcoming.len(), 1);
+        // Worked out again (a sync), the one shown is not shown twice...
+        reminders
+            .upcoming
+            .insert(0, upcoming("2026-12-22T08:50:00Z", "just now"));
+        // ...but one a late sync brought, still current, is.
+        reminders
+            .upcoming
+            .insert(1, upcoming("2026-12-22T08:52:00Z", "late sync"));
+        assert_eq!(
+            titles(take_due(&mut reminders, at("2026-12-22T08:56:00Z"))),
+            ["late sync"]
+        );
+        assert_eq!(
+            titles(take_due(&mut reminders, at("2026-12-22T09:00:00Z"))),
+            ["to come"]
+        );
+    }
+
+    #[test]
+    fn the_time_list_counts_quarters_and_for_an_end_the_length() {
+        let starts = time_choices(None, false);
+        assert_eq!(starts.len(), 96);
+        assert_eq!(starts[0], ("0:00".to_owned(), "0:00".to_owned()));
+        assert_eq!(starts[38], ("9:30".to_owned(), "9:30".to_owned()));
+        let ends = time_choices(Some((9, 30)), true);
+        assert_eq!(ends[0], ("9:45".to_owned(), "9:45am (15 mins)".to_owned()));
+        assert_eq!(
+            ends[2],
+            ("10:15".to_owned(), "10:15am (45 mins)".to_owned())
+        );
+        assert_eq!(ends[3].1, "10:30am (1 hr)");
+        assert_eq!(ends[4].1, "10:45am (1.25 hrs)");
+        assert_eq!(ends[5].1, "11am (1.5 hrs)");
+        assert_eq!(ends[7].1, "11:30am (2 hrs)");
+        assert_eq!(ends.last().unwrap().0, "23:45");
+    }
+
+    #[test]
+    fn a_calendars_name_becomes_a_safe_file_name() {
+        assert_eq!(file_stem("Team (work)"), "Team (work)");
+        assert_eq!(file_stem("../../.bashrc"), "bashrc");
+        assert_eq!(file_stem("a/b\\c"), "a_b_c");
+        assert_eq!(file_stem("..."), "calendar");
+        assert_eq!(file_stem(&"x".repeat(200)).len(), 60);
+        let folder = tempfile::tempdir().unwrap();
+        let first = write_new_file(folder.path(), "Team", "ics", "one").unwrap();
+        assert_eq!(first, folder.path().join("Team.ics"));
+        // A name taken, or a link pointing nowhere, is not written through.
+        let link = folder.path().join("Team (2).ics");
+        std::os::unix::fs::symlink(folder.path().join("nowhere"), link).unwrap();
+        let third = write_new_file(folder.path(), "Team", "ics", "three").unwrap();
+        assert_eq!(third, folder.path().join("Team (3).ics"));
+        assert!(!folder.path().join("nowhere").exists());
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "one");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&third).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_second_zone_labels_the_hours_with_its_own_clock() {
+        let day = date("2026-12-22");
+        let prague = chrono_tz::Europe::Prague;
+        let labels = second_hour_labels(day, prague, chrono_tz::America::New_York, false);
+        assert_eq!(labels.len(), 24);
+        assert_eq!(labels[0], "");
+        // 9:00 in Prague is 3:00 in New York in December.
+        assert_eq!(labels[9], "3:00");
+        let india = second_hour_labels(day, prague, chrono_tz::Asia::Kolkata, true);
+        assert_eq!(india[9], "1:30pm");
+        assert_eq!(zone_abbreviation(day, chrono_tz::America::New_York), "EST");
+        // In March New York has changed its clock and Prague not yet: 9:00 is 4:00.
+        let march = second_hour_labels(
+            date("2027-03-22"),
+            prague,
+            chrono_tz::America::New_York,
+            false,
+        );
+        assert_eq!(march[9], "4:00");
+    }
+
+    #[test]
+    fn focus_fetches_changes_at_most_once_a_minute() {
+        let start = std::time::Instant::now();
+        assert!(focus_sync_due(None, start));
+        assert!(!focus_sync_due(
+            Some(start),
+            start + StdDuration::from_secs(59)
+        ));
+        assert!(focus_sync_due(Some(start), start + FOCUS_SYNC_GAP));
+    }
+
+    #[test]
+    fn only_the_schedule_grows_by_pages() {
+        let day = date("2026-12-21");
+        assert_eq!(
+            Span::Schedule.range_extended(day, 2),
+            (day, 3 * SCHEDULE_DAYS)
+        );
+        assert_eq!(Span::Week.range_extended(day, 2), Span::Week.range(day));
+        assert_eq!(Span::Day.range_extended(day, 5), (day, 1));
+    }
+
+    #[test]
     fn calendar_colour_is_used_unless_the_event_has_its_own() {
         let calendar: CalendarListEntry =
             serde_json::from_str(r##"{"id": "c", "backgroundColor": "#16a765"}"##).unwrap();
@@ -3815,7 +4944,8 @@ mod tests {
             color_id: Some("11".into()),
             ..Event::default()
         };
-        assert_eq!(event_color(&plain, &calendar), rgb(0x16a765));
+        // The API's classic green is drawn as the web draws it: Basil.
+        assert_eq!(event_color(&plain, &calendar), rgb(0x0b8043));
         assert_eq!(event_color(&coloured, &calendar), rgb(0xd50000));
     }
 

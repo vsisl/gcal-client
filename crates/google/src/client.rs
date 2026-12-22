@@ -217,6 +217,39 @@ fn people_in(answer: &Value) -> Vec<Person> {
     people
 }
 
+/// The few of the account's Google Calendar settings the app takes over, once, when
+/// the first account is added: the web shows them that way to the same person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UserSettings {
+    /// The first day of the week, counted from Monday (0) to Sunday (6).
+    pub week_start: Option<u32>,
+    pub twelve_hour: Option<bool>,
+}
+
+impl UserSettings {
+    /// Reads the items of `settings.list` (`{"id": …, "value": …}`). Google counts
+    /// `weekStart` from Sunday ("0"); anything unknown is left out.
+    pub fn from_items(items: &[Value]) -> Self {
+        let mut settings = UserSettings::default();
+        for item in items {
+            let value = item.get("value").and_then(Value::as_str);
+            match (item.get("id").and_then(Value::as_str), value) {
+                (Some("weekStart"), Some(day)) => {
+                    settings.week_start = day
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|day| *day < 7)
+                        .map(|day| (day + 6) % 7);
+                }
+                (Some("format24HourTime"), Some("true")) => settings.twelve_hour = Some(false),
+                (Some("format24HourTime"), Some("false")) => settings.twelve_hour = Some(true),
+                _ => {}
+            }
+        }
+        settings
+    }
+}
+
 /// Every item of a collection, plus the token to ask only for changes next time.
 #[derive(Debug)]
 pub struct Listing {
@@ -312,6 +345,14 @@ impl GoogleClient {
             &|_| (),
         )
         .await
+    }
+
+    /// The account's settings in Google Calendar (week start, clock, ...).
+    pub async fn user_settings(&self) -> Result<UserSettings, ApiError> {
+        let listing = self
+            .list(&["users", "me", "settings"], &[], None, &|_| ())
+            .await?;
+        Ok(UserSettings::from_items(&listing.items))
     }
 
     /// A calendar's events: everything, or only changes since `sync_token`.
@@ -453,6 +494,86 @@ impl GoogleClient {
         )
         .await
         .map_err(gone_if_missing)?;
+        Ok(())
+    }
+
+    /// Makes a new calendar owned by the account; Google puts it on the account's list.
+    /// Returns its identifier.
+    pub async fn create_calendar(&self, name: &str, time_zone: &str) -> Result<String, ApiError> {
+        #[derive(Deserialize)]
+        struct Created {
+            id: String,
+        }
+        let body = serde_json::json!({ "summary": name, "timeZone": time_zone });
+        let created: Created = self
+            .send(Method::POST, &["calendars"], &[], Some(&body), None)
+            .await?
+            .json()
+            .await?;
+        Ok(created.id)
+    }
+
+    /// Gives a calendar the account owns a new name, for everyone who sees it.
+    pub async fn rename_calendar(&self, calendar_id: &str, name: &str) -> Result<(), ApiError> {
+        let body = serde_json::json!({ "summary": name });
+        self.send(
+            Method::PATCH,
+            &["calendars", calendar_id],
+            &[],
+            Some(&body),
+            None,
+        )
+        .await
+        .map_err(gone_if_missing)?;
+        Ok(())
+    }
+
+    /// Gives a calendar a name of the account's own, which only it sees (the calendar
+    /// list's `summaryOverride`).
+    pub async fn set_calendar_own_name(
+        &self,
+        calendar_id: &str,
+        name: &str,
+    ) -> Result<(), ApiError> {
+        let body = serde_json::json!({ "summaryOverride": name });
+        self.send(
+            Method::PATCH,
+            &["users", "me", "calendarList", calendar_id],
+            &[],
+            Some(&body),
+            None,
+        )
+        .await
+        .map_err(gone_if_missing)?;
+        Ok(())
+    }
+
+    /// Sets the colour the account sees a calendar in: one of Google's 24 calendar
+    /// colours, by its `colorId`.
+    pub async fn set_calendar_color(
+        &self,
+        calendar_id: &str,
+        color_id: u32,
+    ) -> Result<(), ApiError> {
+        let body = serde_json::json!({ "colorId": color_id.to_string() });
+        self.send(
+            Method::PATCH,
+            &["users", "me", "calendarList", calendar_id],
+            &[],
+            Some(&body),
+            None,
+        )
+        .await
+        .map_err(gone_if_missing)?;
+        Ok(())
+    }
+
+    /// Deletes a calendar the account owns, with all its events, for everyone. One that
+    /// is gone already is reported as [`ApiError::Gone`].
+    pub async fn delete_calendar(&self, calendar_id: &str) -> Result<(), ApiError> {
+        self.send(Method::DELETE, &["calendars", calendar_id], &[], None, None)
+            .await
+            .map_err(gone_if_missing)?;
         Ok(())
     }
 
@@ -1329,6 +1450,109 @@ mod tests {
         });
         assert!(!refused.is_transient());
         assert!(!ApiError::Auth(AuthError::Expired).is_transient());
+    }
+
+    #[tokio::test]
+    async fn creates_renames_colours_and_deletes_a_calendar() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/calendars"))
+            .and(body_json(
+                json!({"summary": "Trips", "timeZone": "Europe/Prague"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "c1@group"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/calendars/c1@group"))
+            .and(body_json(json!({"summary": "Travel"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/users/me/calendarList/c1@group"))
+            .and(body_json(json!({"colorId": "8"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/users/me/calendarList/c1@group"))
+            .and(body_json(json!({"summaryOverride": "Mine"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/calendars/c1@group"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/calendars/gone@group"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let client = client(&server).await;
+        let id = client
+            .create_calendar("Trips", "Europe/Prague")
+            .await
+            .unwrap();
+        assert_eq!(id, "c1@group");
+        client.rename_calendar(&id, "Travel").await.unwrap();
+        client.set_calendar_color(&id, 8).await.unwrap();
+        client.set_calendar_own_name(&id, "Mine").await.unwrap();
+        client.delete_calendar(&id).await.unwrap();
+        assert!(matches!(
+            client.delete_calendar("gone@group").await,
+            Err(ApiError::Gone)
+        ));
+    }
+
+    #[test]
+    fn google_settings_are_read_in_the_apps_terms() {
+        let items = [
+            json!({"id": "weekStart", "value": "0"}),
+            json!({"id": "format24HourTime", "value": "false"}),
+            json!({"id": "timezone", "value": "Europe/Prague"}),
+        ];
+        assert_eq!(
+            UserSettings::from_items(&items),
+            UserSettings {
+                week_start: Some(6),
+                twelve_hour: Some(true)
+            }
+        );
+        let monday = [json!({"id": "weekStart", "value": "1"})];
+        assert_eq!(UserSettings::from_items(&monday).week_start, Some(0));
+        let saturday = [json!({"id": "weekStart", "value": "6"})];
+        assert_eq!(UserSettings::from_items(&saturday).week_start, Some(5));
+        let odd = [
+            json!({"id": "weekStart", "value": "9"}),
+            json!({"id": "format24HourTime"}),
+        ];
+        assert_eq!(UserSettings::from_items(&odd), UserSettings::default());
+    }
+
+    #[tokio::test]
+    async fn fetches_the_accounts_settings() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/users/me/settings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "items": [{"id": "weekStart", "value": "1"},
+                          {"id": "format24HourTime", "value": "true"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let settings = client(&server).await.user_settings().await.unwrap();
+        assert_eq!(settings.week_start, Some(0));
+        assert_eq!(settings.twelve_hour, Some(false));
     }
 
     #[tokio::test]

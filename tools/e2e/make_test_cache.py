@@ -28,7 +28,8 @@ import tempfile
 
 # The cache's layout this script knows: its version and every table. With another
 # version there may be tables holding other accounts' data that would not be cleaned.
-KNOWN_VERSION = 3
+# Version 4 added accounts.scopes: a column of the account row, deleted with it.
+KNOWN_VERSION = 4
 KNOWN_TABLES = {"accounts", "calendars", "events", "settings"}
 
 
@@ -76,6 +77,12 @@ def main():
         copy.execute("DELETE FROM calendars WHERE account_id != ?", row)
         copy.execute("DELETE FROM accounts WHERE id != ?", row)
         copy.execute("DELETE FROM settings")
+        # The scripts read times and days as the app shows them with a week from Monday
+        # and the 24-hour clock. The app would otherwise take both from the account's
+        # Google settings on its first sync (Sunday and 12 hours for a new Gmail
+        # account); marked as taken already, they stay as set here.
+        copy.executemany("INSERT INTO settings (key, value) VALUES (?, ?)",
+                         [("week_start", "0"), ("twelve_hour", "0"), ("settings_seeded", "1")])
         copy.commit()
         # Deleted rows stay readable in the file until it is rewritten.
         copy.execute("VACUUM")

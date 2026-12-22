@@ -239,6 +239,7 @@ owner's two test accounts only).
 | `guests.py` | guests in the editor, the question about e-mails | — |
 | `meet.py` | a Google Meet link: create, remove, undo | — |
 | `subscribe.py` | adding a calendar to the account's list and taking it off (a public holiday calendar), a refused one | — |
+| `calendars.py` | a calendar of the account's own: create, colour, rename, delete (named "AT cal") | — |
 | `zoom.py` | zoom through the settings | — |
 | `perms.py` | the settings' list of what the account allows (reads only; "Allow" is not pressed) | — |
 | `pair.py` | an invitation between two test accounts, from both sides: invite, answer, rename, delete | a second test account and a second test app (below) |

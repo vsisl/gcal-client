@@ -4,7 +4,7 @@ from common import *
 
 
 time.sleep(4)
-key("c")
+key("C")
 for ch in "AT quick": key(ch)
 time.sleep(0.3); shot("quick-card")
 key(ENTER)

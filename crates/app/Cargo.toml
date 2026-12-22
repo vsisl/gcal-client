@@ -18,17 +18,22 @@ anyhow = "1.0.104"
 chrono = "0.4.45"
 chrono-tz = "0.10.4"
 dirs = "7.0.0"
-gcal-core = { version = "0.1.0", path = "../core" }
-gcal-google = { version = "0.1.0", path = "../google" }
-gcal-store = { version = "0.1.0", path = "../store" }
-gcal-sync = { version = "0.1.0", path = "../sync" }
+gcal-core = { version = "0.2.0", path = "../core" }
+gcal-google = { version = "0.2.0", path = "../google" }
+gcal-store = { version = "0.2.0", path = "../store" }
+gcal-sync = { version = "0.2.0", path = "../sync" }
 iana-time-zone = "0.1.65"
 # Already built for Slint; only the formats Google serves profile pictures in.
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 oo7 = "0.7.1"
 open = "5.4.5"
 serde_json = "1.0.154"
-slint = "1.18"
+# winit's window events tell when the window is brought to the front (sync on focus);
+# that access is "unstable" across Slint's minor versions, hence the pin.
+slint = { version = "~1.18", features = ["unstable-winit-030"] }
+# Already in the build through oo7: the desktop's notifications, and one copy of the
+# app at a time (D-Bus).
+zbus = { version = "6.3.0", default-features = false, features = ["tokio", "service"] }
 tokio = { version = "1.54.1", features = ["rt", "macros", "sync", "time"] }
 
 [build-dependencies]

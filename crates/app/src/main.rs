@@ -3,8 +3,10 @@
 //! Started without arguments it opens the window. The commands below are a small
 //! command-line front end to the same pieces, kept for diagnosing sign-in and sync.
 
+mod autostart;
 mod editor;
 mod gui;
+mod instance;
 mod pictures;
 mod vault;
 mod worker;
@@ -294,8 +296,14 @@ async fn patch(
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    if args.is_empty() {
-        return gui::run();
+    match args.as_slice() {
+        // A copy that runs already shows its window instead.
+        [] if instance::activate_running() => return Ok(()),
+        [] => return gui::run(false),
+        // Started at login while a copy runs: nothing to do.
+        ["--hidden"] if instance::is_running() => return Ok(()),
+        ["--hidden"] => return gui::run(true),
+        _ => {}
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

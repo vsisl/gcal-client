@@ -29,6 +29,9 @@ export struct AllDayItem {
     first-day: int,
     last-day: int,
     row: int,
+    // Goes on before or after the days shown: that end is cut square.
+    continues-before: bool,
+    continues-after: bool,
     // Whether it can be dragged to other days.
     movable: bool,
     color: color,
@@ -134,6 +137,10 @@ export struct MonthChip {
     row: int,
     // Drawn as a bar in the event's colour rather than as plain text.
     filled: bool,
+    // The bar goes on in the week before or after: that end is cut square and reaches
+    // the edge of the row, as on the web.
+    continues-before: bool,
+    continues-after: bool,
     color: color,
     text-color: color,
 }
@@ -141,6 +148,9 @@ export struct MonthChip {
 // One line of the schedule view: an event on one of the days it touches.
 export struct ScheduleRow {
     instance: int,
+    // Not an event: the red line for the present moment, between what has begun and
+    // what has not. Carries today's date when today has nothing before it.
+    now: bool,
     // The first line of its day carries the date.
     first-of-day: bool,
     day-number: string,
@@ -212,6 +222,16 @@ export struct SidebarRow {
     shown: bool,
     // A calendar the account subscribed to: it can be taken off the list again.
     removable: bool,
+    // The account owns it: it can be renamed, and deleted unless it is the main one.
+    owned: bool,
+    primary: bool,
+}
+
+// One of Google's 24 calendar colours.
+export struct PaletteColor {
+    id: int,
+    color: color,
+    name: string,
 }
 
 export enum StatusKind {
@@ -633,6 +653,66 @@ component RadioRow inherits Rectangle {
     }
 }
 
+// One column of the keyboard shortcuts: group headings and lines of keys.
+component ShortcutColumn inherits VerticalLayout {
+    in property <[{head: bool, keys: string, what: string}]> lines;
+    alignment: start;
+    spacing: 6px;
+    width: 50%;
+    for line in root.lines: HorizontalLayout {
+        spacing: 12px;
+        padding-top: line.head ? 8px : 0px;
+        if line.head: Text {
+            text: line.what;
+            font-size: 14px;
+            font-weight: 600;
+            color: Theme.text;
+        }
+        if !line.head: Text {
+            width: 140px;
+            text: line.keys;
+            font-size: 13px;
+            font-weight: 600;
+            color: Theme.text;
+        }
+        if !line.head: Text {
+            text: line.what;
+            font-size: 13px;
+            color: Theme.text;
+            wrap: word-wrap;
+        }
+    }
+}
+
+// The icon in the desktop's tray while the app keeps running without its window
+// (a setting): it brings the window back, or ends the app.
+export component Tray inherits SystemTrayIcon {
+    icon: @image-url("../../../packaging/io.github.vsisl.gcal_client.svg");
+    tooltip: @tr("Calendar");
+    title: @tr("Calendar");
+    // Shown only when the setting asks for it (Rust sets it).
+    visible: false;
+    callback open-window();
+    callback quit-app();
+    clicked => {
+        root.open-window();
+    }
+    Menu {
+        MenuItem {
+            title: @tr("Open");
+            activated => {
+                root.open-window();
+            }
+        }
+        MenuItem {
+            title: @tr("Quit");
+            activated => {
+                root.quit-app();
+            }
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     title: "gcal-client";
     icon: @image-url("../../../packaging/io.github.vsisl.gcal_client.svg");
@@ -652,9 +732,29 @@ export component AppWindow inherits Window {
     // Which entry of the view switcher is active: 0 day, 1 week, 2 month, 3 four days,
     // 4 schedule.
     in property <int> view-index: 1;
-    property <bool> is-month: root.view-index == 2;
-    property <bool> is-schedule: root.view-index == 4;
-    property <bool> is-year: root.view-index == 5;
+    // Search results take the place of the view, as a schedule of what matched.
+    property <bool> is-month: root.view-index == 2 && !root.searching;
+    property <bool> is-schedule: root.view-index == 4 || root.searching;
+    property <bool> is-year: root.view-index == 5 && !root.searching;
+    // The search field is in the top bar (/ or the Search button).
+    in-out property <bool> search-open;
+    // Results are shown (Rust says so once a search ran).
+    in-out property <bool> searching;
+    in-out property <string> search-text;
+    callback search(string);
+    callback search-closed();
+    function close-search() {
+        root.search-open = false;
+        root.search-text = "";
+        root.search-closed();
+        keys.focus();
+    }
+    public function scroll-schedule-to-row(row: int) {
+        // From the rows themselves: the list's laid-out height is not updated yet when
+        // its rows have just changed. Search results have no row for the present moment,
+        // so every row is 40px, below 8px of padding and above 16px.
+        agenda-scroll.viewport-y = -Math.max(0px, Math.min(row * 40px, root.schedule.length * 40px + 24px - agenda-scroll.height));
+    }
     // The views in the order of their numbers, and the key of each. The fourth has as
     // many days as the settings say.
     in property <int> custom-days: 4;
@@ -702,6 +802,10 @@ export component AppWindow inherits Window {
     changed month-capacity => {
         root.month-resized();
     }
+    // Settings in the cache were changed from elsewhere (taken from Google).
+    callback prefs-changed();
+    // The schedule was scrolled near its end.
+    callback schedule-end-reached();
     // A cell of the month view was chosen: show that day.
     callback open-day(int);
     in property <[TimedItem]> timed;
@@ -767,6 +871,19 @@ export component AppWindow inherits Window {
     callback editor-guest-optional(int);
     // The start was typed into: the form as it was, the start's new date and time.
     // Returns the form with them, and with the end moved to keep the event's length.
+    // The editor's picker: 0 closed, 1 start date, 2 end date (a small month), 3 start
+    // time, 4 end time (a list). Opened from the ▾ beside a field; Rust fills it.
+    in-out property <int> picker;
+    in property <string> picker-title;
+    in property <[MiniDay]> picker-days;
+    in property <[string]> picker-times;
+    in property <int> picker-time-row;
+    // Where the picker opens: under the ▾ that opened it, in window coordinates.
+    in-out property <length> picker-x;
+    in-out property <length> picker-y;
+    callback picker-open(int);
+    callback picker-page(int);
+    callback picker-choose(int);
     callback editor-start-edited(EditorForm, string, string) -> EditorForm;
     // The end was typed into, or "all day" ticked or unticked: the form as it is now.
     callback editor-length-edited(EditorForm);
@@ -804,6 +921,18 @@ export component AppWindow inherits Window {
     callback subscribe-typed(string, int);
     // Account, and what was typed: a colleague's address or a calendar's identifier.
     callback subscribe-calendar(int, string);
+    // A new calendar of the account's own, by name.
+    callback create-calendar(int, string);
+    // The options of one calendar (the ⋮ of its row), as on the web.
+    in-out property <bool> options-visible;
+    in-out property <SidebarRow> options-row;
+    in-out property <bool> options-confirm-delete;
+    in property <[PaletteColor]> calendar-palette;
+    callback calendar-only(int, string);
+    callback calendar-export(int, string);
+    callback calendar-color(int, string, int);
+    callback calendar-rename(int, string, string);
+    callback calendar-delete(int, string);
     // Account and calendar: off the account's list.
     callback unsubscribe-calendar(int, string);
     // The calendar whose removal from the list is being confirmed in the sidebar, as
@@ -815,11 +944,28 @@ export component AppWindow inherits Window {
     property <bool> settings-permissions;
     // The hours' labels beside the day columns, in the clock that was chosen.
     in property <[string]> hour-labels;
+    // The secondary time zone: its hours beside the main ones, and the short names of
+    // both above them; empty when there is none.
+    in property <[string]> second-hour-labels;
+    in property <string> second-zone-label;
+    in property <string> zone-label;
+    // The settings' field: the zone's name, and why a typed one was refused.
+    in property <string> second-zone-text;
+    in-out property <string> second-zone-error;
+    callback second-zone-chosen(string);
     // Choices of the settings card: the week's first day (Monday, Sunday, Saturday)
     // and the clock (24 hours, 12 hours). Rust sets what is remembered and is told of
     // a new choice.
     in-out property <int> week-start-choice;
     in-out property <int> clock-choice;
+    // Whether the app goes on running, for notifications, when its window is closed.
+    in-out property <bool> keep-running;
+    callback keep-running-chosen(bool);
+    // Whether the app starts at login (with its tray icon only).
+    in-out property <bool> start-at-login;
+    callback start-at-login-chosen(bool);
+    // The app's own version, shown at the foot of the settings.
+    in property <string> app-version;
     callback week-start-chosen(int);
     callback clock-chosen(int);
     // Light or dark: 0 as the desktop, 1 light, 2 dark. Rust sets the remembered choice
@@ -1047,7 +1193,7 @@ export component AppWindow inherits Window {
     }
     // The height of an hour when two fingers began to pinch.
     property <length> pinch-start;
-    property <length> gutter: 56px;
+    property <length> gutter: root.second-zone-label != "" ? 104px : 56px;
     property <length> head-h: 80px;
     property <length> bar-h: 22px;
     property <length> strip-h: Math.max(1, root.all-day-rows) * bar-h + 6px;
@@ -1089,7 +1235,9 @@ export component AppWindow inherits Window {
             }
             if (root.editor-visible) {
                 // Keys its fields did not take.
-                if (event.text == Key.Escape) {
+                if (event.text == Key.Escape && root.picker != 0) {
+                    root.picker = 0;
+                } else if (event.text == Key.Escape) {
                     root.editor-visible = false;
                 } else if (event.modifiers.control && (event.text == "s" || event.text == Key.Return)) {
                     root.editor-save(root.editor, root.draft-calendar);
@@ -1110,11 +1258,22 @@ export component AppWindow inherits Window {
                 }
                 return accept;
             }
+            if (root.options-visible) {
+                // Keys its field did not take.
+                if (event.text == Key.Escape) {
+                    root.options-visible = false;
+                }
+                return accept;
+            }
             if (root.goto-visible) {
                 // Keys its field did not take.
                 if (event.text == Key.Escape) {
                     root.goto-visible = false;
                 }
+                return accept;
+            }
+            if ((root.search-open || root.searching) && event.text == Key.Escape && !root.detail-visible && !root.settings-visible && !root.help-visible) {
+                root.close-search();
                 return accept;
             }
             if (event.modifiers.control && (event.text == "+" || event.text == "=")) {
@@ -1127,6 +1286,15 @@ export component AppWindow inherits Window {
             }
             if (event.modifiers.control && event.text == "0") {
                 root.set-hour-height(48px);
+                return accept;
+            }
+            // Ctrl+Z and Ctrl+/ as on the web, beside z and ?.
+            if (event.modifiers.control && (event.text == "z" || event.text == "Z") && root.toast != "" && root.toast-undo && !root.settings-visible && !root.help-visible) {
+                root.undo();
+                return accept;
+            }
+            if (event.modifiers.control && event.text == "/" && !root.settings-visible) {
+                root.help-visible = !root.help-visible;
                 return accept;
             }
             if (event.modifiers.control || event.modifiers.alt || event.modifiers.meta) {
@@ -1151,6 +1319,10 @@ export component AppWindow inherits Window {
             }
             if (event.text == "g") {
                 root.goto-visible = true;
+                return accept;
+            }
+            if (event.text == "/") {
+                root.search-open = true;
                 return accept;
             }
             if (root.view-menu-visible) {
@@ -1188,8 +1360,21 @@ export component AppWindow inherits Window {
                 root.editor-requested(root.detail-instance);
                 return accept;
             }
+            // As on the web: c opens the full editor, Shift+C the small card for a timed
+            // event and q the small card for an all-day one.
             if (event.text == "c") {
                 root.ask-draft(-1, 0, false, 0, root.width / 2 - 200px, root.height / 3);
+                if (root.draft-visible) {
+                    root.editor-from-draft("", root.draft-calendar);
+                }
+                return accept;
+            }
+            if (event.text == "C") {
+                root.ask-draft(-1, 0, false, 0, root.width / 2 - 200px, root.height / 3);
+                return accept;
+            }
+            if (event.text == "q") {
+                root.ask-draft(-1, 0, true, 0, root.width / 2 - 200px, root.height / 3);
                 return accept;
             }
             if (event.text == "z" && root.toast != "" && root.toast-undo) {
@@ -1251,7 +1436,36 @@ export component AppWindow inherits Window {
                 padding-right: 16px;
                 spacing: 8px;
 
-                VerticalLayout {
+                // Searching: a way back and the field, in place of the navigation.
+                if root.search-open || root.searching: VerticalLayout {
+                    alignment: center;
+                    TextButton {
+                        text: "←";
+                        width: 36px;
+                        accessible-label: @tr("Back");
+                        clicked => {
+                            root.close-search();
+                        }
+                    }
+                }
+                if root.search-open || root.searching: VerticalLayout {
+                    alignment: center;
+                    Field {
+                        width: 480px;
+                        hint: @tr("Search");
+                        value: root.search-text;
+                        take-focus: true;
+                        edited(text) => {
+                            root.search-text = text;
+                        }
+                        accepted(text) => {
+                            root.search-text = text;
+                            root.search(text);
+                        }
+                    }
+                }
+
+                if !root.search-open && !root.searching: VerticalLayout {
                     alignment: center;
                     TextButton {
                         text: @tr("Today");
@@ -1262,7 +1476,7 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                VerticalLayout {
+                if !root.search-open && !root.searching: VerticalLayout {
                     alignment: center;
                     TextButton {
                         text: "‹";
@@ -1274,7 +1488,7 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                VerticalLayout {
+                if !root.search-open && !root.searching: VerticalLayout {
                     alignment: center;
                     TextButton {
                         text: "›";
@@ -1286,7 +1500,7 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                Text {
+                if !root.search-open && !root.searching: Text {
                     text: root.period-title;
                     font-size: 22px;
                     color: Theme.text;
@@ -1306,6 +1520,16 @@ export component AppWindow inherits Window {
                     horizontal-alignment: right;
                     overflow: elide;
                     max-width: 420px;
+                }
+
+                if !root.search-open && !root.searching: VerticalLayout {
+                    alignment: center;
+                    TextButton {
+                        text: @tr("Search");
+                        clicked => {
+                            root.search-open = true;
+                        }
+                    }
                 }
 
                 // The view, as a button that opens the list of views, as on the web.
@@ -1618,6 +1842,22 @@ export component AppWindow inherits Window {
                                     horizontal-stretch: 1;
                                 }
 
+                                VerticalLayout {
+                                    alignment: center;
+                                    TextButton {
+                                        text: "⋮";
+                                        height: 24px;
+                                        width: 24px;
+                                        text-color: Theme.text-dim;
+                                        accessible-label: @tr("Options for {}", row.text);
+                                        clicked => {
+                                            root.options-row = row;
+                                            root.options-confirm-delete = false;
+                                            root.options-visible = true;
+                                        }
+                                    }
+                                }
+
                                 // A subscribed calendar can leave the list, asked twice.
                                 if row.removable && root.confirm-unsubscribe != "\{row.account-id}/\{row.calendar-id}": VerticalLayout {
                                     alignment: center;
@@ -1711,6 +1951,26 @@ export component AppWindow inherits Window {
                             }
                         }
 
+                        // The zones' short names, above their hours.
+                        if root.second-zone-label != "": Text {
+                            x: 0;
+                            y: head-h + 4px;
+                            width: 44px;
+                            horizontal-alignment: right;
+                            text: root.second-zone-label;
+                            font-size: 10px;
+                            color: Theme.text-dim;
+                        }
+                        if root.second-zone-label != "": Text {
+                            x: 0;
+                            y: head-h + 4px;
+                            width: gutter - 12px;
+                            horizontal-alignment: right;
+                            text: root.zone-label;
+                            font-size: 10px;
+                            color: Theme.text-dim;
+                        }
+
                         // All-day strip.
                         for d in root.day-count: Rectangle {
                             x: gutter + d * day-w;
@@ -1738,11 +1998,16 @@ export component AppWindow inherits Window {
                             property <length> press-x;
                             property <int> press-generation;
 
-                            x: gutter + (item.first-day + self.drag-days) * day-w + 2px;
+                            property <length> left-gap: item.continues-before ? 0px : 2px;
+                            property <length> right-gap: item.continues-after ? 0px : 6px;
+                            x: gutter + (item.first-day + self.drag-days) * day-w + self.left-gap;
                             y: head-h + 2px + item.row * bar-h;
-                            width: (item.last-day - item.first-day + 1) * day-w - 8px;
+                            width: (item.last-day - item.first-day + 1) * day-w - self.left-gap - self.right-gap;
                             height: bar-h - 2px;
-                            border-radius: 4px;
+                            border-top-left-radius: item.continues-before ? 0px : 4px;
+                            border-bottom-left-radius: item.continues-before ? 0px : 4px;
+                            border-top-right-radius: item.continues-after ? 0px : 4px;
+                            border-bottom-right-radius: item.continues-after ? 0px : 4px;
                             background: item.color;
                             opacity: self.dragging ? 0.7 : 1;
                             clip: true;
@@ -1878,6 +2143,17 @@ export component AppWindow inherits Window {
                                 width: gutter - 12px;
                                 horizontal-alignment: right;
                                 text: root.hour-labels[h];
+                                font-size: 10px;
+                                color: Theme.text-dim;
+                            }
+                            // The secondary zone's hours, in a column of their own left
+                            // of the main ones.
+                            for label[h] in root.second-hour-labels: Text {
+                                x: 0;
+                                y: h * hour-h - 7px;
+                                width: 44px;
+                                horizontal-alignment: right;
+                                text: label;
                                 font-size: 10px;
                                 color: Theme.text-dim;
                             }
@@ -2177,11 +2453,16 @@ export component AppWindow inherits Window {
                         for chip in root.month-chips: Rectangle {
                             property <string> shown-title: chip.title == "" ? @tr("(No title)") : chip.title;
 
-                            x: chip.first-day * month-col-w + 2px;
+                            property <length> left-gap: chip.continues-before ? 0px : 2px;
+                            property <length> right-gap: chip.continues-after ? 0px : 4px;
+                            x: chip.first-day * month-col-w + self.left-gap;
                             y: month-names-h + chip.week * month-row-h + month-number-h + chip.row * bar-h;
-                            width: (chip.last-day - chip.first-day + 1) * month-col-w - 6px;
+                            width: (chip.last-day - chip.first-day + 1) * month-col-w - self.left-gap - self.right-gap;
                             height: bar-h - 2px;
-                            border-radius: 4px;
+                            border-top-left-radius: chip.continues-before ? 0px : 4px;
+                            border-bottom-left-radius: chip.continues-before ? 0px : 4px;
+                            border-top-right-radius: chip.continues-after ? 0px : 4px;
+                            border-bottom-right-radius: chip.continues-after ? 0px : 4px;
                             background: chip.filled ? chip.color : chip-touch.has-hover ? Theme.hover : transparent;
                             clip: true;
                             accessible-role: list-item;
@@ -2297,10 +2578,24 @@ export component AppWindow inherits Window {
                     }
                     }
                     // The schedule: the coming days' events as a list.
-                    Flickable {
+                    agenda-scroll := Flickable {
                         visible: root.is-schedule;
                         interactive: false;
                         content-height: agenda.preferred-height;
+
+                        // Near the end, ask for more days: the web's schedule has no end.
+                        changed viewport-y => {
+                            if (root.is-schedule && self.height - self.viewport-y > self.viewport-height - 400px) {
+                                root.schedule-end-reached();
+                            }
+                        }
+                        // A list shorter than the window cannot be scrolled to its end:
+                        // it asks for more by itself.
+                        changed viewport-height => {
+                            if (root.is-schedule && !root.searching && self.viewport-height < self.height + 400px) {
+                                root.schedule-end-reached();
+                            }
+                        }
 
                         agenda := VerticalLayout {
                             alignment: start;
@@ -2308,12 +2603,35 @@ export component AppWindow inherits Window {
                             padding-bottom: 16px;
 
                             for row in root.schedule: Rectangle {
-                                height: 40px;
-                                background: row-touch.has-hover ? Theme.hover : transparent;
+                                height: row.now && !row.first-of-day ? 12px : 40px;
+                                background: row-touch.has-hover && !row.now ? Theme.hover : transparent;
                                 accessible-role: list-item;
-                                accessible-label: "\{row.day-number} \{row.day-name}, \{row.time}, \{row.title}";
+                                accessible-label: row.now ? @tr("Now") : "\{row.day-number} \{row.day-name}, \{row.time}, \{row.title}";
                                 accessible-action-default => {
-                                    root.show-detail(row.instance, self.absolute-position.x + 200px, self.absolute-position.y);
+                                    if (!row.now) {
+                                        root.show-detail(row.instance, self.absolute-position.x + 200px, self.absolute-position.y);
+                                    }
+                                }
+
+                                if row.now: Rectangle {
+                                    x: 144px;
+                                    y: (parent.height - self.height) / 2;
+                                    width: parent.width - self.x - 8px;
+                                    height: 12px;
+                                    Rectangle {
+                                        x: 0;
+                                        width: 12px;
+                                        height: 12px;
+                                        border-radius: 6px;
+                                        background: Theme.now;
+                                    }
+                                    Rectangle {
+                                        x: 6px;
+                                        y: 5px;
+                                        width: parent.width - 6px;
+                                        height: 2px;
+                                        background: Theme.now;
+                                    }
                                 }
 
                                 if row.first-of-day: Rectangle {
@@ -2325,6 +2643,7 @@ export component AppWindow inherits Window {
                                 }
 
                                 row-touch := TouchArea {
+                                    enabled: !row.now;
                                     mouse-cursor: pointer;
                                     clicked => {
                                         root.show-detail(row.instance, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
@@ -2358,6 +2677,7 @@ export component AppWindow inherits Window {
                                     vertical-alignment: center;
                                 }
                                 Rectangle {
+                                    visible: !row.now;
                                     x: 150px;
                                     y: (parent.height - self.height) / 2;
                                     width: 12px;
@@ -2367,6 +2687,7 @@ export component AppWindow inherits Window {
                                 }
 
                                 Text {
+                                    visible: !row.now;
                                     x: 178px;
                                     width: 130px;
                                     height: parent.height;
@@ -2377,6 +2698,7 @@ export component AppWindow inherits Window {
                                 }
 
                                 Text {
+                                    visible: !row.now;
                                     x: 316px;
                                     width: parent.width - self.x - 16px;
                                     height: parent.height;
@@ -2390,7 +2712,7 @@ export component AppWindow inherits Window {
                             }
                             if root.schedule.length == 0: Text {
                                 height: 80px;
-                                text: @tr("Nothing planned in these days.");
+                                text: root.searching ? @tr("No events match your search.") : @tr("Nothing planned in these days.");
                                 font-size: 14px;
                                 color: Theme.text-dim;
                                 horizontal-alignment: center;
@@ -3070,7 +3392,7 @@ export component AppWindow inherits Window {
             background: #00000066;
             TouchArea { }
         }
-        if root.editor-visible: Rectangle {
+        if root.editor-visible: editor-card := Rectangle {
             width: Math.min(560px, root.width - 24px);
             height: Math.min(editor-form.preferred-height + editor-foot.preferred-height, root.height - 24px);
             background: Theme.card;
@@ -3085,6 +3407,139 @@ export component AppWindow inherits Window {
             accessible-label: root.editor-new ? @tr("New event") : @tr("Edit event");
 
             TouchArea { }
+
+            // The picker over the form, under the ▾ that opened it. A click beside it
+            // closes it.
+            if root.picker != 0: TouchArea {
+                z: 10;
+                clicked => {
+                    root.picker = 0;
+                }
+            }
+            if root.picker == 1 || root.picker == 2: Rectangle {
+                z: 11;
+                x: Math.max(0px, Math.min(root.picker-x - editor-card.absolute-position.x - 220px, editor-card.width - self.width));
+                y: Math.min(root.picker-y - editor-card.absolute-position.y, editor-card.height - self.height);
+                width: 260px;
+                height: 300px;
+                background: Theme.card;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.line;
+                drop-shadow-blur: 12px;
+                drop-shadow-color: #00000040;
+                accessible-role: groupbox;
+                accessible-label: root.picker-title;
+                TouchArea { }
+                Text {
+                    x: 14px;
+                    y: 10px;
+                    text: root.picker-title;
+                    font-size: 14px;
+                    font-weight: 500;
+                    color: Theme.text;
+                }
+                TextButton {
+                    x: parent.width - 72px;
+                    y: 4px;
+                    width: 32px;
+                    height: 30px;
+                    text: "‹";
+                    accessible-label: @tr("Previous month");
+                    clicked => {
+                        root.picker-page(-1);
+                    }
+                }
+                TextButton {
+                    x: parent.width - 38px;
+                    y: 4px;
+                    width: 32px;
+                    height: 30px;
+                    text: "›";
+                    accessible-label: @tr("Next month");
+                    clicked => {
+                        root.picker-page(1);
+                    }
+                }
+                for name[i] in root.weekday-names: Text {
+                    x: 10px + i * 34px;
+                    y: 42px;
+                    width: 34px;
+                    text: name;
+                    font-size: 10px;
+                    color: Theme.text-dim;
+                    horizontal-alignment: center;
+                }
+                for day[i] in root.picker-days: Rectangle {
+                    x: 10px + Math.mod(i, 7) * 34px + 3px;
+                    y: 62px + Math.floor(i / 7) * 38px;
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 14px;
+                    background: day.today ? Theme.accent : day-touch.has-hover ? Theme.hover : transparent;
+                    accessible-role: button;
+                    accessible-label: day.label;
+                    accessible-action-default => {
+                        root.picker-choose(i);
+                    }
+                    Text {
+                        text: day.label;
+                        font-size: 12px;
+                        color: day.today ? Theme.on-accent : day.dim ? Theme.text-dim : Theme.text;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    day-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.picker-choose(i);
+                        }
+                    }
+                }
+            }
+            if root.picker == 3 || root.picker == 4: Rectangle {
+                z: 11;
+                x: Math.max(0px, Math.min(root.picker-x - editor-card.absolute-position.x - 160px, editor-card.width - self.width));
+                y: Math.min(root.picker-y - editor-card.absolute-position.y, editor-card.height - self.height);
+                width: 190px;
+                height: Math.min(260px, editor-card.height);
+                background: Theme.card;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.line;
+                drop-shadow-blur: 12px;
+                drop-shadow-color: #00000040;
+                clip: true;
+                accessible-role: list;
+                TouchArea { }
+                Flickable {
+                    viewport-height: root.picker-times.length * 32px;
+                    viewport-y: -Math.max(0px, Math.min(root.picker-time-row * 32px - 64px, root.picker-times.length * 32px - self.height));
+                    for label[i] in root.picker-times: Rectangle {
+                        y: i * 32px;
+                        height: 32px;
+                        background: i == root.picker-time-row ? Theme.selected : time-touch.has-hover ? Theme.hover : transparent;
+                        accessible-role: list-item;
+                        accessible-label: label;
+                        accessible-action-default => {
+                            root.picker-choose(i);
+                        }
+                        Text {
+                            x: 14px;
+                            text: label;
+                            font-size: 13px;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                        }
+                        time-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.picker-choose(i);
+                            }
+                        }
+                    }
+                }
+            }
 
             editor-scroll := Flickable {
                 y: 0;
@@ -3118,12 +3573,42 @@ export component AppWindow inherits Window {
                             }
                         }
 
+                        VerticalLayout {
+                            alignment: center;
+                            TextButton {
+                                text: "▾";
+                                width: 28px;
+                                height: 32px;
+                                accessible-label: @tr("Choose the start date");
+                                clicked => {
+                                    root.picker-x = self.absolute-position.x;
+                                    root.picker-y = self.absolute-position.y + self.height;
+                                    root.picker-open(1);
+                                }
+                            }
+                        }
+
                         if !root.editor.all-day: Field {
                             width: 110px;
                             hint: "9:30";
                             value: root.editor.start-time;
                             edited(text) => {
                                 root.editor = root.editor-start-edited(root.editor, root.editor.start-date, text);
+                            }
+                        }
+
+                        if !root.editor.all-day: VerticalLayout {
+                            alignment: center;
+                            TextButton {
+                                text: "▾";
+                                width: 28px;
+                                height: 32px;
+                                accessible-label: @tr("Choose the start time");
+                                clicked => {
+                                    root.picker-x = self.absolute-position.x;
+                                    root.picker-y = self.absolute-position.y + self.height;
+                                    root.picker-open(3);
+                                }
                             }
                         }
                     }
@@ -3139,6 +3624,21 @@ export component AppWindow inherits Window {
                             }
                         }
 
+                        VerticalLayout {
+                            alignment: center;
+                            TextButton {
+                                text: "▾";
+                                width: 28px;
+                                height: 32px;
+                                accessible-label: @tr("Choose the end date");
+                                clicked => {
+                                    root.picker-x = self.absolute-position.x;
+                                    root.picker-y = self.absolute-position.y + self.height;
+                                    root.picker-open(2);
+                                }
+                            }
+                        }
+
                         if !root.editor.all-day: Field {
                             width: 110px;
                             hint: "10:30";
@@ -3146,6 +3646,21 @@ export component AppWindow inherits Window {
                             edited(text) => {
                                 root.editor.end-time = text;
                                 root.editor-length-edited(root.editor);
+                            }
+                        }
+
+                        if !root.editor.all-day: VerticalLayout {
+                            alignment: center;
+                            TextButton {
+                                text: "▾";
+                                width: 28px;
+                                height: 32px;
+                                accessible-label: @tr("Choose the end time");
+                                clicked => {
+                                    root.picker-x = self.absolute-position.x;
+                                    root.picker-y = self.absolute-position.y + self.height;
+                                    root.picker-open(4);
+                                }
                             }
                         }
                     }
@@ -3875,6 +4390,41 @@ export component AppWindow inherits Window {
                     }
                 }
 
+                if !root.offline: Text {
+                    text: @tr("Or a new calendar of your own:");
+                    font-size: 13px;
+                    color: Theme.text-dim;
+                }
+
+                if !root.offline: HorizontalLayout {
+                    spacing: 8px;
+                    create-field := Field {
+                        hint: @tr("Name of the new calendar");
+                        property <string> typed;
+                        edited(text) => {
+                            self.typed = text;
+                        }
+                        accepted(text) => {
+                            if (text != "") {
+                                root.create-calendar(root.subscribe-account, text);
+                                root.subscribe-email = "";
+                            }
+                        }
+                    }
+
+                    TextButton {
+                        text: @tr("Create");
+                        height: 36px;
+                        outlined: true;
+                        clicked => {
+                            if (create-field.typed != "") {
+                                root.create-calendar(root.subscribe-account, create-field.typed);
+                                root.subscribe-email = "";
+                            }
+                        }
+                    }
+                }
+
                 HorizontalLayout {
                     alignment: end;
                     spacing: 4px;
@@ -3894,6 +4444,175 @@ export component AppWindow inherits Window {
                             if (subscribe-field.typed != "") {
                                 root.subscribe-calendar(root.subscribe-account, subscribe-field.typed);
                                 root.subscribe-email = "";
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // A calendar's options, as the web's menu of a calendar has them.
+        if root.options-visible: TouchArea {
+            clicked => {
+                root.options-visible = false;
+            }
+        }
+        if root.options-visible: Rectangle {
+            width: Math.min(340px, root.width - 24px);
+            height: Math.min(options-box.preferred-height, root.height - 24px);
+            background: Theme.card;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Theme.line;
+            drop-shadow-blur: 24px;
+            drop-shadow-offset-y: 6px;
+            drop-shadow-color: #00000040;
+            clip: true;
+            accessible-role: groupbox;
+            accessible-label: @tr("Options for {}", root.options-row.text);
+
+            TouchArea { }
+
+            options-box := VerticalLayout {
+                padding: 20px;
+                padding-bottom: 12px;
+                spacing: 10px;
+
+                Text {
+                    text: root.options-row.text;
+                    font-size: 18px;
+                    color: Theme.text;
+                    overflow: elide;
+                }
+
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 8px;
+                    TextButton {
+                        text: @tr("Display this only");
+                        outlined: true;
+                        clicked => {
+                            root.calendar-only(root.options-row.account-id, root.options-row.calendar-id);
+                            root.options-visible = false;
+                        }
+                    }
+                    TextButton {
+                        text: @tr("Export (.ics)");
+                        outlined: true;
+                        clicked => {
+                            root.options-visible = false;
+                            root.calendar-export(root.options-row.account-id, root.options-row.calendar-id);
+                        }
+                    }
+                }
+
+                // The 24 colours, six to a row as on the web. Changes need Google:
+                // offline the card only shows and exports.
+                if !root.offline: Rectangle {
+                    height: 4 * 36px;
+                    for swatch[i] in root.calendar-palette: Rectangle {
+                        x: Math.mod(i, 6) * 40px + 4px;
+                        y: Math.floor(i / 6) * 36px + 4px;
+                        width: 28px;
+                        height: 28px;
+                        border-radius: 14px;
+                        background: swatch.color;
+                        border-width: swatch-touch.has-hover ? 2px : 0px;
+                        border-color: Theme.text;
+                        accessible-role: button;
+                        accessible-label: @tr("{}, set calendar colour", swatch.name);
+                        accessible-action-default => {
+                            swatch-touch.clicked();
+                        }
+                        // The calendar's colour now, as the web marks it.
+                        if swatch.color == root.options-row.color: Text {
+                            text: "✓";
+                            font-size: 16px;
+                            color: #ffffff;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        swatch-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.calendar-color(root.options-row.account-id, root.options-row.calendar-id, swatch.id);
+                                root.options-visible = false;
+                            }
+                        }
+                    }
+                }
+
+                if root.options-row.owned && !root.offline: Text {
+                    text: @tr("Name");
+                    font-size: 12px;
+                    font-weight: 500;
+                    color: Theme.text-dim;
+                }
+                if root.options-row.owned && !root.offline: HorizontalLayout {
+                    spacing: 8px;
+                    rename-field := Field {
+                        hint: @tr("Name");
+                        value: root.options-row.text;
+                        property <string> typed: root.options-row.text;
+                        edited(text) => {
+                            self.typed = text;
+                        }
+                        accepted(text) => {
+                            if (text != "" && text != root.options-row.text) {
+                                root.calendar-rename(root.options-row.account-id, root.options-row.calendar-id, text);
+                                root.options-visible = false;
+                            }
+                        }
+                    }
+                    TextButton {
+                        text: @tr("Rename");
+                        height: 36px;
+                        outlined: true;
+                        clicked => {
+                            if (rename-field.typed != "" && rename-field.typed != root.options-row.text) {
+                                root.calendar-rename(root.options-row.account-id, root.options-row.calendar-id, rename-field.typed);
+                                root.options-visible = false;
+                            }
+                        }
+                    }
+                }
+
+                if root.options-row.owned && !root.options-row.primary && root.options-confirm-delete: Text {
+                    text: @tr("Delete “{}” and all its events, for everyone who sees it? This cannot be undone.", root.options-row.text);
+                    font-size: 13px;
+                    color: Theme.danger;
+                    wrap: word-wrap;
+                    height: self.preferred-height;
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 4px;
+                    if root.options-row.owned && !root.options-row.primary && !root.options-confirm-delete && !root.offline: TextButton {
+                        text: @tr("Delete calendar");
+                        height: 32px;
+                        text-color: Theme.danger;
+                        clicked => {
+                            root.options-confirm-delete = true;
+                        }
+                    }
+                    if root.options-confirm-delete && !root.offline: TextButton {
+                        text: @tr("Delete");
+                        height: 32px;
+                        text-color: Theme.danger;
+                        clicked => {
+                            root.calendar-delete(root.options-row.account-id, root.options-row.calendar-id);
+                            root.options-visible = false;
+                        }
+                    }
+                    TextButton {
+                        text: root.options-confirm-delete ? @tr("Keep") : @tr("Close");
+                        height: 32px;
+                        clicked => {
+                            if (root.options-confirm-delete) {
+                                root.options-confirm-delete = false;
+                            } else {
+                                root.options-visible = false;
                             }
                         }
                     }
@@ -4031,6 +4750,32 @@ export component AppWindow inherits Window {
                     }
 
                     Text {
+                        text: @tr("Secondary time zone");
+                        font-size: 12px;
+                        font-weight: 500;
+                        color: Theme.text-dim;
+                    }
+
+                    Field {
+                        hint: @tr("None (such as America/New_York)");
+                        value: root.second-zone-text;
+                        accepted(text) => {
+                            root.second-zone-chosen(text);
+                        }
+                    }
+
+                    if root.second-zone-error != "": Text {
+                        text: root.second-zone-error;
+                        font-size: 12px;
+                        color: Theme.danger;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle {
+                        height: 8px;
+                    }
+
+                    Text {
                         text: @tr("Zoom of the day columns");
                         font-size: 12px;
                         font-weight: 500;
@@ -4082,6 +4827,42 @@ export component AppWindow inherits Window {
                     }
 
                     Text {
+                        text: @tr("Notifications");
+                        font-size: 12px;
+                        font-weight: 500;
+                        color: Theme.text-dim;
+                    }
+
+                    CheckRow {
+                        text: @tr("Keep running after the window is closed");
+                        checked: root.keep-running;
+                        toggled => {
+                            root.keep-running = !root.keep-running;
+                            root.keep-running-chosen(root.keep-running);
+                        }
+                    }
+
+                    CheckRow {
+                        text: @tr("Start when I log in");
+                        checked: root.start-at-login;
+                        toggled => {
+                            root.start-at-login = !root.start-at-login;
+                            root.start-at-login-chosen(root.start-at-login);
+                        }
+                    }
+
+                    Text {
+                        text: @tr("Notifications are shown only while the app runs. It then stays in the tray; quit it from there.");
+                        font-size: 12px;
+                        color: Theme.text-dim;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle {
+                        height: 8px;
+                    }
+
+                    Text {
                         text: @tr("Accounts");
                         font-size: 12px;
                         font-weight: 500;
@@ -4097,6 +4878,16 @@ export component AppWindow inherits Window {
                                 root.settings-permissions = true;
                             }
                         }
+                    }
+
+                    Rectangle {
+                        height: 8px;
+                    }
+
+                    Text {
+                        text: @tr("Version {}", root.app-version);
+                        font-size: 12px;
+                        color: Theme.text-dim;
                     }
                 }
 
@@ -4273,7 +5064,7 @@ export component AppWindow inherits Window {
             }
         }
         if root.help-visible: Rectangle {
-            width: Math.min(380px, root.width - 24px);
+            width: Math.min(800px, root.width - 24px);
             height: Math.min(shortcuts.preferred-height, root.height - 24px);
             background: Theme.card;
             border-radius: 12px;
@@ -4302,42 +5093,46 @@ export component AppWindow inherits Window {
                     height: 6px;
                 }
 
-                for line in [
-                    { keys: "t", what: @tr("Today") },
-                    { keys: "j / n", what: @tr("Next period") },
-                    { keys: "k / p", what: @tr("Previous period") },
-                    { keys: "d / 1", what: @tr("Day view") },
-                    { keys: "w / 2", what: @tr("Week view") },
-                    { keys: "m / 3", what: @tr("Month view") },
-                    { keys: "x / 4", what: @tr("Custom view (a few days)") },
-                    { keys: "a / 5", what: @tr("Schedule view") },
-                    { keys: "y / 6", what: @tr("Year view") },
-                    { keys: "r", what: @tr("Refresh") },
-                    { keys: "g", what: @tr("Go to a date") },
-                    { keys: "c", what: @tr("Create an event") },
-                    { keys: "e", what: @tr("Edit the open event") },
-                    { keys: "Ctrl+S", what: @tr("Save in the editor") },
-                    { keys: "s", what: @tr("Settings") },
-                    { keys: "Ctrl + / −", what: @tr("Zoom the day columns (also Ctrl and the wheel)") },
-                    { keys: "Ctrl+0", what: @tr("Usual zoom") },
-                    { keys: "Esc", what: @tr("Close event details") },
-                    { keys: "Delete", what: @tr("Delete the open event") },
-                    { keys: "z", what: @tr("Undo the last change") },
-                    { keys: "?", what: @tr("Show or hide this list") },
-                ]: HorizontalLayout {
-                    spacing: 12px;
-                    Text {
-                        width: 70px;
-                        text: line.keys;
-                        font-size: 13px;
-                        font-weight: 600;
-                        color: Theme.text;
+                // In the web's groups and words, in two columns; the app's own keys
+                // (refresh, zoom) last.
+                HorizontalLayout {
+                    spacing: 24px;
+                    ShortcutColumn {
+                        lines: [
+                            { head: true, what: @tr("Navigation") },
+                            { keys: "k / p", what: @tr("Previous period") },
+                            { keys: "j / n", what: @tr("Next period") },
+                            { keys: "t", what: @tr("Today") },
+                            { keys: "g", what: @tr("Go to date") },
+                            { head: true, what: @tr("Views") },
+                            { keys: "1 / d", what: @tr("Day view") },
+                            { keys: "2 / w", what: @tr("Week view") },
+                            { keys: "3 / m", what: @tr("Month view") },
+                            { keys: "4 / x", what: @tr("Custom view") },
+                            { keys: "5 / a", what: @tr("Schedule view") },
+                            { keys: "6 / y", what: @tr("Year view") },
+                            { head: true, what: @tr("Actions") },
+                            { keys: "c", what: @tr("Create event") },
+                            { keys: "e", what: @tr("Edit event") },
+                            { keys: "Backspace / Delete", what: @tr("Delete event") },
+                            { keys: "Ctrl+Z / z", what: @tr("Undo last action (if possible)") },
+                            { keys: "Esc", what: @tr("Back to calendar view") },
+                            { keys: "Ctrl+S / Ctrl+Enter", what: @tr("Save event") },
+                        ];
                     }
 
-                    Text {
-                        text: line.what;
-                        font-size: 13px;
-                        color: Theme.text;
+                    ShortcutColumn {
+                        lines: [
+                            { head: true, what: @tr("Application") },
+                            { keys: "/", what: @tr("Search") },
+                            { keys: "q", what: @tr("Open create dialogue (all-day event)") },
+                            { keys: "Shift+C", what: @tr("Open create dialogue (timed event)") },
+                            { keys: "s", what: @tr("Settings") },
+                            { keys: "Ctrl+/ or ?", what: @tr("Open shortcut Help") },
+                            { keys: "r", what: @tr("Refresh") },
+                            { keys: "Ctrl + / −", what: @tr("Zoom the day columns (also Ctrl and the wheel)") },
+                            { keys: "Ctrl+0", what: @tr("Usual zoom") },
+                        ];
                     }
                 }
             }

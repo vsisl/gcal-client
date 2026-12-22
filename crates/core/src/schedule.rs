@@ -4,7 +4,7 @@
 //! all-day entries come before timed ones, and days without events are left out by the
 //! caller simply because they have no entries.
 
-use chrono::{Duration, NaiveDate, NaiveTime};
+use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 use chrono_tz::Tz;
 
 use crate::model::EventTime;
@@ -39,6 +39,27 @@ pub fn schedule(
     days: i64,
     zone: Tz,
 ) -> Vec<ScheduleEntry> {
+    listing(spans, first_day, days, zone, false)
+}
+
+/// As [`schedule`], but each instance once, on the first of the days it touches: for
+/// search results, where an event lasting years must not make a line for each day.
+pub fn schedule_once(
+    spans: &[(EventTime, EventTime)],
+    first_day: NaiveDate,
+    days: i64,
+    zone: Tz,
+) -> Vec<ScheduleEntry> {
+    listing(spans, first_day, days, zone, true)
+}
+
+fn listing(
+    spans: &[(EventTime, EventTime)],
+    first_day: NaiveDate,
+    days: i64,
+    zone: Tz,
+    once: bool,
+) -> Vec<ScheduleEntry> {
     // (day, all-day entries first, time of day it starts at, index) orders the list.
     let mut keyed = Vec::new();
     for (index, &(start, end)) in spans.iter().enumerate() {
@@ -64,7 +85,8 @@ pub fn schedule(
         };
         let from = (first - first_day).num_days();
         let to = (last - first_day).num_days();
-        for day in from.max(0)..=to.min(days - 1) {
+        let last = if once { from.max(0) } else { to.min(days - 1) };
+        for day in from.max(0)..=last.min(days - 1) {
             let part = match starts_at {
                 None => DayPart::AllDay,
                 Some(_) if from == to => DayPart::Whole,
@@ -91,6 +113,30 @@ pub fn schedule(
             part,
         })
         .collect()
+}
+
+/// Where the web's red line for the present moment goes in the list made by
+/// [`schedule`]: before the first entry of today that starts later than `now`, or else
+/// before the first entry of a later day. `None` when today is not among the days.
+pub fn now_marker(
+    entries: &[ScheduleEntry],
+    spans: &[(EventTime, EventTime)],
+    first_day: NaiveDate,
+    days: i64,
+    now: DateTime<Utc>,
+    zone: Tz,
+) -> Option<usize> {
+    let today = (now.with_timezone(&zone).date_naive() - first_day).num_days();
+    if !(0..days).contains(&today) {
+        return None;
+    }
+    let today = today as i32;
+    let later = |entry: &ScheduleEntry| {
+        let starts_later = matches!(entry.part, DayPart::Whole | DayPart::Starts)
+            && matches!(spans.get(entry.index), Some((EventTime::Timed(start), _)) if *start > now);
+        entry.day > today || (entry.day == today && starts_later)
+    };
+    Some(entries.iter().position(later).unwrap_or(entries.len()))
 }
 
 #[cfg(test)]
@@ -158,6 +204,42 @@ mod tests {
         // Monday 22:00 to the midnight that ends Tuesday, Prague time.
         let entries = listed(&[timed("2026-11-16T21:00:00Z", "2026-11-17T23:00:00Z")]);
         assert_eq!(entries, [(0, 0, DayPart::Starts), (1, 0, DayPart::AllDay)]);
+    }
+
+    #[test]
+    fn the_present_moment_goes_between_what_has_begun_and_what_has_not() {
+        let first: NaiveDate = "2026-11-16".parse().unwrap();
+        let spans = [
+            all_day("2026-11-17", "2026-11-18"),
+            timed("2026-11-17T08:00:00Z", "2026-11-17T09:00:00Z"),
+            timed("2026-11-17T13:00:00Z", "2026-11-17T14:00:00Z"),
+            timed("2026-11-18T08:00:00Z", "2026-11-18T09:00:00Z"),
+        ];
+        let entries = schedule(&spans, first, 7, ZONE);
+        let at = |now: &str| now_marker(&entries, &spans, first, 7, now.parse().unwrap(), ZONE);
+        // Tuesday noon: after the all-day event and the morning, before the afternoon.
+        assert_eq!(at("2026-11-17T11:00:00Z"), Some(2));
+        // Monday, a day without events: before Tuesday's first.
+        assert_eq!(at("2026-11-16T11:00:00Z"), Some(0));
+        // Sunday, after everything.
+        assert_eq!(at("2026-11-22T11:00:00Z"), Some(4));
+        // Not among the days shown.
+        assert_eq!(at("2026-11-23T11:00:00Z"), None);
+        assert_eq!(at("2026-11-15T11:00:00Z"), None);
+    }
+
+    #[test]
+    fn once_lists_each_event_on_its_first_day_only() {
+        let first = "2026-11-16".parse().unwrap();
+        let spans = [
+            all_day("2026-11-10", "2030-01-01"),
+            timed("2026-11-17T21:00:00Z", "2026-11-19T09:00:00Z"),
+        ];
+        let entries: Vec<_> = schedule_once(&spans, first, 7, ZONE)
+            .into_iter()
+            .map(|e| (e.day, e.index, e.part))
+            .collect();
+        assert_eq!(entries, [(0, 0, DayPart::AllDay), (1, 1, DayPart::Starts)]);
     }
 
     #[test]

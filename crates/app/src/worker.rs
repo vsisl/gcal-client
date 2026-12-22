@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail};
 use gcal_core::{Event, EventTime};
 use gcal_google::{
     ApiError, AuthError, ClientConfig, Endpoints, GoogleClient, HttpClient, Permission, TokenSet,
+    UserSettings,
 };
 use gcal_store::{AccountId, Store};
 use gcal_sync::{Progress, SyncError, SyncReport};
@@ -21,7 +22,7 @@ use slint::Weak;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Mutex, watch};
 
-use crate::gui::{AppWindow, StatusKind};
+use crate::gui::{AppWindow, SETTINGS_SEEDED, StatusKind, TWELVE_HOUR, WEEK_START};
 use crate::pictures::{PICTURE_SIZE, round_picture};
 use crate::vault::Vault;
 use crate::{load_config, open_store};
@@ -74,6 +75,17 @@ pub enum Command {
     /// Fetches the profile pictures of people the window shows, as known to `account`
     /// (its contacts, its organisation's directory, or its own profile), where a
     /// picture's address is not known yet. Each that is found goes to the window.
+    /// Makes, renames, recolours or deletes a calendar of `account`, then fetches the
+    /// list again.
+    ManageCalendar {
+        account: AccountId,
+        change: CalendarChange,
+    },
+    /// Shows a notification on the desktop: an event's reminder.
+    Notify {
+        title: String,
+        body: String,
+    },
     Pictures {
         account: AccountId,
         people: Vec<String>,
@@ -182,9 +194,31 @@ pub enum Deletion {
     },
 }
 
-/// Starts the worker thread and returns the channel for sending it commands.
-pub fn spawn(ui: Weak<AppWindow>) -> UnboundedSender<Command> {
+/// A change to one of an account's calendars.
+#[derive(Debug, Clone)]
+pub enum CalendarChange {
+    Create {
+        name: String,
+    },
+    Rename {
+        calendar_id: String,
+        name: String,
+    },
+    /// One of Google's 24 calendar colours, 1 to 24.
+    Color {
+        calendar_id: String,
+        color_id: u32,
+    },
+    Delete {
+        calendar_id: String,
+    },
+}
+
+/// Starts the worker thread and returns the channel for sending it commands, and the
+/// answer to whether this copy of the app is the only one (see `instance::serve`).
+pub fn spawn(ui: Weak<AppWindow>) -> (UnboundedSender<Command>, std::sync::mpsc::Receiver<bool>) {
     let (sender, receiver) = unbounded_channel();
+    let (claimed, claim) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("worker".into())
         .spawn(move || {
@@ -193,10 +227,10 @@ pub fn spawn(ui: Weak<AppWindow>) -> UnboundedSender<Command> {
                 .build()
                 .expect("cannot start the background runtime");
             let tasks = tokio::task::LocalSet::new();
-            runtime.block_on(tasks.run_until(run(ui, receiver)));
+            runtime.block_on(tasks.run_until(run(ui, receiver, claimed)));
         })
         .expect("cannot start the background thread");
-    sender
+    (sender, claim)
 }
 
 /// What the worker is doing right now. Several commands can run at once, so the status
@@ -250,6 +284,11 @@ struct Worker {
     /// no pictures are fetched.
     picture_http: Option<HttpClient>,
     pictures: Rc<RefCell<PictureLookups>>,
+    /// The session bus, for the desktop's notifications, and whether the notification
+    /// service reads markup in a notification's text; found out when first needed.
+    /// Held while a notification is sent, so that a burst of them opens one
+    /// connection and sends them one after another.
+    bus: Rc<Mutex<Option<(zbus::Connection, bool)>>>,
 }
 
 /// What the worker knows of profile pictures while the app runs.
@@ -346,13 +385,18 @@ impl std::fmt::Display for Superseded {
 
 impl std::error::Error for Superseded {}
 
-async fn run(ui: Weak<AppWindow>, mut commands: UnboundedReceiver<Command>) {
+async fn run(
+    ui: Weak<AppWindow>,
+    mut commands: UnboundedReceiver<Command>,
+    claimed: std::sync::mpsc::Sender<bool>,
+) {
     let http = HttpClient::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .build()
         .unwrap_or_default();
     let picture_http = gcal_google::picture_http_client(CONNECT_TIMEOUT, REQUEST_TIMEOUT).ok();
+    tokio::task::spawn_local(crate::instance::serve(ui.clone(), claimed));
     let worker = Worker {
         ui,
         http,
@@ -363,6 +407,7 @@ async fn run(ui: Weak<AppWindow>, mut commands: UnboundedReceiver<Command>) {
         cache: Rc::default(),
         suggesting: Rc::default(),
         pictures: Rc::default(),
+        bus: Rc::default(),
     };
     while let Some(command) = commands.recv().await {
         // Each command runs as its own task: a sign-in waiting on the browser must not
@@ -373,7 +418,10 @@ async fn run(ui: Weak<AppWindow>, mut commands: UnboundedReceiver<Command>) {
             // reload closes an open details card and forgets the series' occurrences.
             let reload = !matches!(
                 command,
-                Command::SyncAll | Command::SuggestGuests { .. } | Command::Pictures { .. }
+                Command::SyncAll
+                    | Command::SuggestGuests { .. }
+                    | Command::Pictures { .. }
+                    | Command::Notify { .. }
             );
             // A change the user asked for and did not get is said in a dialog, not in
             // the status line, where it is easily missed.
@@ -385,6 +433,7 @@ async fn run(ui: Weak<AppWindow>, mut commands: UnboundedReceiver<Command>) {
                 Command::RestoreEvent { .. } => Some("The event could not be brought back."),
                 Command::Subscribe { .. } => Some("The calendar was not added."),
                 Command::Unsubscribe { .. } => Some("The calendar was not removed from the list."),
+                Command::ManageCalendar { .. } => Some("The calendar was not changed."),
                 _ => None,
             };
             // Changes run one at a time, in the order they were asked for, and never
@@ -397,7 +446,8 @@ async fn run(ui: Weak<AppWindow>, mut commands: UnboundedReceiver<Command>) {
                 | Command::RemoveAccount(_)
                 | Command::Grant { .. }
                 | Command::SuggestGuests { .. }
-                | Command::Pictures { .. } => None,
+                | Command::Pictures { .. }
+                | Command::Notify { .. } => None,
                 _ => Some(worker.cache.lock().await),
             };
             let result = match command {
@@ -419,6 +469,16 @@ async fn run(ui: Weak<AppWindow>, mut commands: UnboundedReceiver<Command>) {
                     serial,
                 } => {
                     worker.suggest_guests(account, &query, serial).await;
+                    Ok(())
+                }
+                Command::ManageCalendar { account, change } => {
+                    worker.manage_calendar(account, change).await
+                }
+                Command::Notify { title, body } => {
+                    // A desktop without a notification service is no error to show.
+                    if let Err(error) = worker.notify_desktop(&title, &body).await {
+                        eprintln!("A notification could not be shown: {error}");
+                    }
                     Ok(())
                 }
                 Command::Pictures { account, people } => {
@@ -807,6 +867,9 @@ impl Worker {
         self.pictures.borrow_mut().forget_account(account);
         self.data_changed();
         let result = self.sync_account(&client, &mut store, account).await;
+        if result.is_ok() {
+            self.seed_settings(&client, &store).await;
+        }
         if let Some(problem) = sync_problem(&email, &result) {
             bail!(problem);
         }
@@ -928,6 +991,79 @@ impl Worker {
         self.sync_accounts().await
     }
 
+    /// Takes the week's first day and the clock from the account's settings at Google,
+    /// once for the app (the first account to sync), so that the app starts out as the
+    /// web looks to the same person. A choice made in the app's settings is kept. If
+    /// Google cannot be asked now, the next sync tries again.
+    async fn seed_settings(&self, client: &GoogleClient, store: &Store) {
+        if !matches!(store.setting(SETTINGS_SEEDED), Ok(None)) {
+            return;
+        }
+        let Ok(google) = client.user_settings().await else {
+            return;
+        };
+        if seed_settings_from(store, google).is_ok() {
+            let _ = self
+                .ui
+                .upgrade_in_event_loop(|ui| ui.invoke_prefs_changed());
+        }
+    }
+
+    /// Shows a notification through the desktop's notification service
+    /// (org.freedesktop.Notifications), under the app's name and icon.
+    async fn notify_desktop(&self, title: &str, body: &str) -> Result<()> {
+        use std::collections::HashMap;
+        use zbus::Variant as Value;
+        const SERVICE: &str = "org.freedesktop.Notifications";
+        const PATH: &str = "/org/freedesktop/Notifications";
+        let mut held = self.bus.lock().await;
+        let (bus, markup) = match held.clone() {
+            Some(found) => found,
+            None => {
+                let bus = zbus::Connection::session().await?;
+                let capabilities: Vec<String> = bus
+                    .call_method(Some(SERVICE), PATH, Some(SERVICE), "GetCapabilities", &())
+                    .await?
+                    .body()
+                    .deserialize()?;
+                let markup = capabilities.iter().any(|c| c == "body-markup");
+                *held = Some((bus.clone(), markup));
+                (bus, markup)
+            }
+        };
+        // The text comes from events, some of them in strangers' calendars: where the
+        // service reads markup, it must not be able to add links or pictures.
+        let body = if markup {
+            escape_markup(body)
+        } else {
+            body.to_owned()
+        };
+        let hints: HashMap<&str, Value> = HashMap::from([
+            ("desktop-entry", Value::from(crate::gui::APP_ID)),
+            ("category", Value::from("x-gnome.calendar")),
+        ]);
+        let actions: Vec<&str> = Vec::new();
+        // -1: the desktop decides how long it stays.
+        let message = (
+            "Calendar",
+            0u32,
+            crate::gui::APP_ID,
+            title,
+            body.as_str(),
+            actions,
+            hints,
+            -1i32,
+        );
+        // A notification service that does not answer must not hold up the ones after.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            bus.call_method(Some(SERVICE), PATH, Some(SERVICE), "Notify", &message),
+        )
+        .await
+        .context("the notification service did not answer")??;
+        Ok(())
+    }
+
     /// Syncs every account. The caller holds the cache lock.
     async fn sync_accounts(&self) -> Result<()> {
         let mut store = open_store()?;
@@ -959,6 +1095,9 @@ impl Worker {
                 continue;
             }
             reached |= result.is_ok();
+            if result.is_ok() {
+                self.seed_settings(&client, &store).await;
+            }
             problems.extend(sync_problem(&account.email, &result));
             // Google says with every access token what the account allows: that is how
             // it is learnt for an account signed in before the app kept it, and how a
@@ -1318,6 +1457,56 @@ impl Worker {
         Ok(())
     }
 
+    async fn manage_calendar(&self, account: AccountId, change: CalendarChange) -> Result<()> {
+        self.clear_error();
+        let saving = self.start(|activity| &mut activity.saving);
+        let client = self.account_client(&open_store()?, account).await?;
+        let answer = match &change {
+            CalendarChange::Create { name } => {
+                let zone = iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".into());
+                client.create_calendar(name, &zone).await.map(|_| ())
+            }
+            CalendarChange::Rename { calendar_id, name } => {
+                // A calendar the account gave a name of its own is listed by that name:
+                // that is the one the user sees, and changes.
+                let own_name = open_store()?
+                    .calendars()?
+                    .into_iter()
+                    .find(|c| c.account_id == account && c.entry.id == *calendar_id)
+                    .is_some_and(|c| c.entry.summary_override.is_some());
+                if own_name {
+                    client.set_calendar_own_name(calendar_id, name).await
+                } else {
+                    client.rename_calendar(calendar_id, name).await
+                }
+            }
+            CalendarChange::Color {
+                calendar_id,
+                color_id,
+            } => client.set_calendar_color(calendar_id, *color_id).await,
+            CalendarChange::Delete { calendar_id } => client.delete_calendar(calendar_id).await,
+        };
+        match answer {
+            Ok(()) => {}
+            // Deleted already: that is what was wanted.
+            Err(ApiError::Gone) if matches!(change, CalendarChange::Delete { .. }) => {}
+            Err(ApiError::Gone) => bail!("Google no longer knows this calendar."),
+            Err(other) => return Err(other.into()),
+        }
+        drop(saving);
+        if matches!(change, CalendarChange::Rename { .. }) {
+            open_store()?.forget_calendar_list_sync_token(account)?;
+        }
+        // Done at Google; the sidebar shows it once the list is fetched again.
+        if let Err(error) = self.sync_accounts().await {
+            self.activity.borrow_mut().error = Some(format!(
+                "The calendar was changed at Google, but the list could not be fetched \
+                 again ({error:#}). Choose Refresh to try again."
+            ));
+        }
+        Ok(())
+    }
+
     async fn remove_account(&self, email: &str) -> Result<()> {
         self.clear_error();
         // Waits for a running sync to finish rather than pulling the account from under it.
@@ -1496,6 +1685,29 @@ fn restorable(mut resource: Value) -> Value {
     resource
 }
 
+/// Text made safe for a notification service that reads markup in it.
+fn escape_markup(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Writes Google's week start and clock into the app's settings where the user has not
+/// chosen them, and notes that this was done.
+fn seed_settings_from(store: &Store, google: UserSettings) -> Result<()> {
+    let pairs = [
+        (WEEK_START, google.week_start),
+        (TWELVE_HOUR, google.twelve_hour.map(u32::from)),
+    ];
+    for (key, value) in pairs {
+        if let Some(value) = value {
+            store.set_setting_if_absent(key, &value.to_string())?;
+        }
+    }
+    store.set_setting(SETTINGS_SEEDED, "1")?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1623,6 +1835,31 @@ mod tests {
                 Permission::Contacts
             ]))),
             vec![Permission::Contacts, Permission::Directory]
+        );
+    }
+
+    #[test]
+    fn markup_in_a_notification_is_shown_as_text() {
+        assert_eq!(
+            escape_markup("<a href=\"x\">R&D</a>"),
+            "&lt;a href=\"x\"&gt;R&amp;D&lt;/a&gt;"
+        );
+    }
+
+    #[test]
+    fn googles_settings_fill_only_what_the_user_has_not_chosen() {
+        let store = Store::open_in_memory().unwrap();
+        store.set_setting(WEEK_START, "0").unwrap();
+        let google = UserSettings {
+            week_start: Some(6),
+            twelve_hour: Some(true),
+        };
+        seed_settings_from(&store, google).unwrap();
+        assert_eq!(store.setting(WEEK_START).unwrap().as_deref(), Some("0"));
+        assert_eq!(store.setting(TWELVE_HOUR).unwrap().as_deref(), Some("1"));
+        assert_eq!(
+            store.setting(SETTINGS_SEEDED).unwrap().as_deref(),
+            Some("1")
         );
     }
 

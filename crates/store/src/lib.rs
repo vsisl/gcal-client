@@ -251,6 +251,16 @@ impl Store {
         Ok(())
     }
 
+    /// Makes the next sync fetch the account's whole calendar list. Google's list of
+    /// changes leaves out a calendar's new name (tried, December 2026).
+    pub fn forget_calendar_list_sync_token(&self, account: AccountId) -> Result<()> {
+        self.conn.execute(
+            "UPDATE accounts SET calendar_list_sync_token = NULL WHERE id = ?1",
+            [account],
+        )?;
+        Ok(())
+    }
+
     /// All calendars of all accounts, ordered by account, then primary first, then by name.
     pub fn calendars(&self) -> Result<Vec<StoredCalendar>> {
         let mut stmt = self.conn.prepare(
@@ -299,6 +309,16 @@ impl Store {
                 row.get(0)
             })
             .optional()?)
+    }
+
+    /// Sets `key` unless it has a value already, in one step: a value written at the
+    /// same time from elsewhere (the window) is kept.
+    pub fn set_setting_if_absent(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO NOTHING",
+            params![key, value],
+        )?;
+        Ok(())
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
@@ -453,6 +473,19 @@ impl Store {
              WHERE is_master = 0 AND recurring_event_id IS NULL
                AND start_ts < ?2 AND end_ts > ?1",
             params![from_ts, to_ts],
+        )
+    }
+
+    /// Every event of one calendar, series and their occurrences included.
+    pub fn calendar_events(
+        &self,
+        account: AccountId,
+        calendar_id: &str,
+    ) -> Result<Vec<StoredEvent>> {
+        self.query_events(
+            "SELECT account_id, calendar_id, json FROM events
+             WHERE account_id = ?1 AND calendar_id = ?2",
+            params![account, calendar_id],
         )
     }
 
@@ -618,6 +651,56 @@ mod tests {
         let first = store.add_account("me@example.com").unwrap();
         assert_eq!(store.add_account("me@example.com").unwrap(), first);
         assert_eq!(store.accounts().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_calendars_events_are_listed_without_other_calendars() {
+        let (mut store, account) = store_with_calendar();
+        let list = [
+            json!({"id": "cal", "summary": "Cal"}),
+            json!({"id": "other"}),
+        ];
+        store
+            .apply_calendar_list(account, &list, Some("list-2"), true)
+            .unwrap();
+        let one = |id: &str| {
+            json!({"id": id, "status": "confirmed",
+                   "start": {"dateTime": "2026-11-16T09:00:00Z"},
+                   "end": {"dateTime": "2026-11-16T10:00:00Z"}})
+        };
+        store
+            .apply_events(account, "cal", &[one("a"), one("b")], None, true)
+            .unwrap();
+        store
+            .apply_events(account, "other", &[one("c")], None, true)
+            .unwrap();
+        let mut ids: Vec<String> = store
+            .calendar_events(account, "cal")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.event.id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["a", "b"]);
+    }
+
+    #[test]
+    fn a_setting_given_already_is_kept() {
+        let store = Store::open_in_memory().unwrap();
+        store.set_setting("week_start", "0").unwrap();
+        store.set_setting_if_absent("week_start", "6").unwrap();
+        store.set_setting_if_absent("twelve_hour", "1").unwrap();
+        assert_eq!(store.setting("week_start").unwrap().as_deref(), Some("0"));
+        assert_eq!(store.setting("twelve_hour").unwrap().as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn a_forgotten_list_token_makes_the_next_sync_a_full_one() {
+        let (store, account) = store_with_calendar();
+        store.forget_calendar_list_sync_token(account).unwrap();
+        assert_eq!(store.calendar_list_sync_token(account).unwrap(), None);
+        // The calendars stay until the full list replaces them.
+        assert_eq!(store.calendars().unwrap().len(), 1);
     }
 
     #[test]
