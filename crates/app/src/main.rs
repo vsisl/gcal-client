@@ -294,8 +294,10 @@ async fn patch(
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    if args.is_empty() {
-        return gui::run();
+    match args.as_slice() {
+        [] => return gui::run(false),
+        ["--hidden"] => return gui::run(true),
+        _ => {}
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

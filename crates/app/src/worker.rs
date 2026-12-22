@@ -256,8 +256,9 @@ struct Worker {
     /// no pictures are fetched.
     picture_http: Option<HttpClient>,
     pictures: Rc<RefCell<PictureLookups>>,
-    /// The session bus, for the desktop's notifications; opened when first needed.
-    bus: Rc<RefCell<Option<zbus::Connection>>>,
+    /// The session bus, for the desktop's notifications, and whether the notification
+    /// service reads markup in a notification's text; found out when first needed.
+    bus: Rc<RefCell<Option<(zbus::Connection, bool)>>>,
 }
 
 /// What the worker knows of profile pictures while the app runs.
@@ -974,14 +975,29 @@ impl Worker {
     async fn notify_desktop(&self, title: &str, body: &str) -> Result<()> {
         use std::collections::HashMap;
         use zbus::Variant as Value;
+        const SERVICE: &str = "org.freedesktop.Notifications";
+        const PATH: &str = "/org/freedesktop/Notifications";
         let existing = self.bus.borrow().clone();
-        let bus = match existing {
-            Some(bus) => bus,
+        let (bus, markup) = match existing {
+            Some(found) => found,
             None => {
                 let bus = zbus::Connection::session().await?;
-                self.bus.replace(Some(bus.clone()));
-                bus
+                let capabilities: Vec<String> = bus
+                    .call_method(Some(SERVICE), PATH, Some(SERVICE), "GetCapabilities", &())
+                    .await?
+                    .body()
+                    .deserialize()?;
+                let markup = capabilities.iter().any(|c| c == "body-markup");
+                self.bus.replace(Some((bus.clone(), markup)));
+                (bus, markup)
             }
+        };
+        // The text comes from events, some of them in strangers' calendars: where the
+        // service reads markup, it must not be able to add links or pictures.
+        let body = if markup {
+            escape_markup(body)
+        } else {
+            body.to_owned()
         };
         let hints: HashMap<&str, Value> = HashMap::from([
             ("desktop-entry", Value::from(crate::gui::APP_ID)),
@@ -989,24 +1005,18 @@ impl Worker {
         ]);
         let actions: Vec<&str> = Vec::new();
         // -1: the desktop decides how long it stays.
-        let body = (
+        let message = (
             "Calendar",
             0u32,
             crate::gui::APP_ID,
             title,
-            body,
+            body.as_str(),
             actions,
             hints,
             -1i32,
         );
-        bus.call_method(
-            Some("org.freedesktop.Notifications"),
-            "/org/freedesktop/Notifications",
-            Some("org.freedesktop.Notifications"),
-            "Notify",
-            &body,
-        )
-        .await?;
+        bus.call_method(Some(SERVICE), PATH, Some(SERVICE), "Notify", &message)
+            .await?;
         Ok(())
     }
 
@@ -1581,6 +1591,13 @@ fn restorable(mut resource: Value) -> Value {
     resource
 }
 
+/// Text made safe for a notification service that reads markup in it.
+fn escape_markup(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 /// Writes Google's week start and clock into the app's settings where the user has not
 /// chosen them, and notes that this was done.
 fn seed_settings_from(store: &Store, google: UserSettings) -> Result<()> {
@@ -1726,6 +1743,14 @@ mod tests {
                 Permission::Contacts
             ]))),
             vec![Permission::Contacts, Permission::Directory]
+        );
+    }
+
+    #[test]
+    fn markup_in_a_notification_is_shown_as_text() {
+        assert_eq!(
+            escape_markup("<a href=\"x\">R&D</a>"),
+            "&lt;a href=\"x\"&gt;R&amp;D&lt;/a&gt;"
         );
     }
 

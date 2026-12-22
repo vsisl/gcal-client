@@ -49,6 +49,8 @@ pub(crate) const TWELVE_HOUR: &str = "twelve_hour";
 /// Set once the week start and clock were taken from the first account's settings
 /// at Google (`worker::seed_settings`).
 pub(crate) const SETTINGS_SEEDED: &str = "settings_seeded";
+/// Setting: the app goes on running in the tray when its window is closed.
+const KEEP_RUNNING: &str = "keep_running";
 const LAST_VIEW: &str = "last_view";
 /// Setting: how many days the custom view shows.
 const CUSTOM_DAYS: &str = "custom_days";
@@ -3295,7 +3297,9 @@ impl View {
 /// entry and icon (`packaging/`, where the files carry the same name).
 pub(crate) const APP_ID: &str = "io.github.vsisl.gcal_client";
 
-pub fn run() -> Result<()> {
+/// Runs the window. `hidden`: started at login, so only the tray icon appears, if the
+/// app is set to keep running; otherwise the window opens as usual.
+pub fn run(hidden: bool) -> Result<()> {
     let ui = AppWindow::new()?;
     ui.set_app_version(env!("CARGO_PKG_VERSION").into());
     // After the first window is made (before it, Slint has no platform to tell and
@@ -3883,7 +3887,42 @@ pub fn run() -> Result<()> {
         let _ = commands.send(Command::SyncAll);
     }
 
-    ui.run()?;
+    // The tray keeps the app running once the window is closed; without it, closing
+    // the window ends the app.
+    let keep_running = view.store.setting(KEEP_RUNNING).ok().flatten().as_deref() == Some("1");
+    let tray = Tray::new()?;
+    if keep_running {
+        tray.show()?;
+    }
+    ui.set_keep_running(keep_running);
+    tray.on_open_window({
+        let ui = ui.as_weak();
+        move || {
+            if let Some(ui) = ui.upgrade() {
+                let _ = ui.show();
+            }
+        }
+    });
+    tray.on_quit_app(|| {
+        let _ = slint::quit_event_loop();
+    });
+    ui.on_keep_running_chosen({
+        let tray = tray.as_weak();
+        let view = view.clone();
+        move |on| {
+            let _ = view
+                .store
+                .set_setting(KEEP_RUNNING, if on { "1" } else { "0" });
+            if let Some(tray) = tray.upgrade() {
+                let _ = if on { tray.show() } else { tray.hide() };
+            }
+        }
+    });
+
+    if !(hidden && keep_running) {
+        ui.show()?;
+    }
+    slint::run_event_loop()?;
     Ok(())
 }
 
