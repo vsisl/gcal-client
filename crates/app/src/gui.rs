@@ -13,7 +13,7 @@ use gcal_core::recurrence::{
     Series, end_series_before, occurrences_before, remaining_series, shift_weekdays,
     single_instance, split_dates,
 };
-use gcal_core::schedule::{DayPart, schedule};
+use gcal_core::schedule::{DayPart, ScheduleEntry, now_marker, schedule};
 use gcal_core::text::plain_text;
 use gcal_core::week::{WeekLayout, layout_days, local_day_start};
 use gcal_core::{CalendarListEntry, Event, EventTime, ResponseStatus};
@@ -645,6 +645,20 @@ fn clock_text(hour: u32, minute: u32, twelve_hour: bool) -> String {
     } else {
         format!("{hour}:{minute:02}{half}")
     }
+}
+
+/// An hour beside the day columns. The web writes the 12-hour clock there as "2 PM",
+/// unlike the "2pm" of an event's time.
+fn hour_label(hour: u32, twelve_hour: bool) -> String {
+    if !twelve_hour {
+        return clock_text(hour, 0, false);
+    }
+    let half = if hour < 12 { "AM" } else { "PM" };
+    let hour = match hour % 12 {
+        0 => 12,
+        hour => hour,
+    };
+    format!("{hour} {half}")
 }
 
 /// Makes `model` equal to `rows` while touching only the rows that differ. Replacing a
@@ -1400,7 +1414,7 @@ impl View {
                 if hour == 0 {
                     SharedString::new()
                 } else {
-                    clock_text(hour, 0, twelve_hour).into()
+                    hour_label(hour, twelve_hour).into()
                 }
             })
             .collect();
@@ -1594,12 +1608,32 @@ impl View {
         } else {
             Vec::new()
         };
+        // The web's red line for the present moment, as a row of its own (`None`).
+        let mut listed: Vec<Option<&ScheduleEntry>> = entries.iter().map(Some).collect();
+        if is_schedule
+            && let Some(at) = now_marker(&entries, &spans, week_start, days, Utc::now(), self.zone)
+        {
+            listed.insert(at, None);
+        }
+        let today_index = (today - week_start).num_days() as i32;
         let mut previous_day = None;
         patch(
             &self.schedule,
-            entries
+            listed
                 .iter()
                 .map(|entry| {
+                    let Some(entry) = entry else {
+                        let first_of_day = previous_day.replace(today_index) != Some(today_index);
+                        return ScheduleRow {
+                            instance: -1,
+                            now: true,
+                            first_of_day,
+                            day_number: today.day().to_string().into(),
+                            day_name: today.format("%b, %a").to_string().to_uppercase().into(),
+                            today: true,
+                            ..ScheduleRow::default()
+                        };
+                    };
                     let day = week_start + Duration::days(i64::from(entry.day));
                     let first_of_day = previous_day.replace(entry.day) != Some(entry.day);
                     let time = match (entry.part, spans[entry.index]) {
@@ -1614,6 +1648,7 @@ impl View {
                     };
                     ScheduleRow {
                         instance: entry.index as i32,
+                        now: false,
                         first_of_day,
                         day_number: day.day().to_string().into(),
                         day_name: day.format("%b, %a").to_string().to_uppercase().into(),
@@ -1698,6 +1733,7 @@ impl View {
                 if let Some(list) = day_lists.get_mut(entry.day as usize) {
                     list.push(ScheduleRow {
                         instance: entry.index as i32,
+                        now: false,
                         first_of_day: list.is_empty(),
                         day_number: day.day().to_string().into(),
                         day_name: day.format("%A").to_string().into(),
@@ -3819,6 +3855,10 @@ mod tests {
         assert_eq!(clock_text(14, 0, true), "2pm");
         assert_eq!(clock_text(0, 30, true), "12:30am");
         assert_eq!(clock_text(12, 0, true), "12pm");
+        assert_eq!(hour_label(13, true), "1 PM");
+        assert_eq!(hour_label(0, true), "12 AM");
+        assert_eq!(hour_label(12, true), "12 PM");
+        assert_eq!(hour_label(13, false), "13:00");
     }
 
     #[test]

@@ -148,6 +148,9 @@ export struct MonthChip {
 // One line of the schedule view: an event on one of the days it touches.
 export struct ScheduleRow {
     instance: int,
+    // Not an event: the red line for the present moment, between what has begun and
+    // what has not. Carries today's date when today has nothing before it.
+    now: bool,
     // The first line of its day carries the date.
     first-of-day: bool,
     day-number: string,
@@ -2338,12 +2341,35 @@ export component AppWindow inherits Window {
                             padding-bottom: 16px;
 
                             for row in root.schedule: Rectangle {
-                                height: 40px;
-                                background: row-touch.has-hover ? Theme.hover : transparent;
+                                height: row.now && !row.first-of-day ? 12px : 40px;
+                                background: row-touch.has-hover && !row.now ? Theme.hover : transparent;
                                 accessible-role: list-item;
-                                accessible-label: "\{row.day-number} \{row.day-name}, \{row.time}, \{row.title}";
+                                accessible-label: row.now ? @tr("Now") : "\{row.day-number} \{row.day-name}, \{row.time}, \{row.title}";
                                 accessible-action-default => {
-                                    root.show-detail(row.instance, self.absolute-position.x + 200px, self.absolute-position.y);
+                                    if (!row.now) {
+                                        root.show-detail(row.instance, self.absolute-position.x + 200px, self.absolute-position.y);
+                                    }
+                                }
+
+                                if row.now: Rectangle {
+                                    x: 144px;
+                                    y: (parent.height - self.height) / 2;
+                                    width: parent.width - self.x - 8px;
+                                    height: 12px;
+                                    Rectangle {
+                                        x: 0;
+                                        width: 12px;
+                                        height: 12px;
+                                        border-radius: 6px;
+                                        background: Theme.now;
+                                    }
+                                    Rectangle {
+                                        x: 6px;
+                                        y: 5px;
+                                        width: parent.width - 6px;
+                                        height: 2px;
+                                        background: Theme.now;
+                                    }
                                 }
 
                                 if row.first-of-day: Rectangle {
@@ -2355,6 +2381,7 @@ export component AppWindow inherits Window {
                                 }
 
                                 row-touch := TouchArea {
+                                    enabled: !row.now;
                                     mouse-cursor: pointer;
                                     clicked => {
                                         root.show-detail(row.instance, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
@@ -2388,6 +2415,7 @@ export component AppWindow inherits Window {
                                     vertical-alignment: center;
                                 }
                                 Rectangle {
+                                    visible: !row.now;
                                     x: 150px;
                                     y: (parent.height - self.height) / 2;
                                     width: 12px;
@@ -2397,6 +2425,7 @@ export component AppWindow inherits Window {
                                 }
 
                                 Text {
+                                    visible: !row.now;
                                     x: 178px;
                                     width: 130px;
                                     height: parent.height;
@@ -2407,6 +2436,7 @@ export component AppWindow inherits Window {
                                 }
 
                                 Text {
+                                    visible: !row.now;
                                     x: 316px;
                                     width: parent.width - self.x - 16px;
                                     height: parent.height;
