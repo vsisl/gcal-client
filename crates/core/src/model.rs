@@ -218,6 +218,18 @@ pub struct Event {
     pub recurring_event_id: Option<String>,
     /// On a changed or cancelled occurrence: when it would have started unchanged.
     pub original_start_time: Option<EventDateTime>,
+    /// Its notifications; absent means the calendar's usual ones.
+    pub reminders: Option<EventReminders>,
+}
+
+/// An event's notifications: the calendar's usual ones, or its own.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventReminders {
+    #[serde(default)]
+    pub use_default: bool,
+    #[serde(default)]
+    pub overrides: Vec<Reminder>,
 }
 
 impl Event {

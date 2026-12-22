@@ -1767,6 +1767,7 @@ dependencies = [
  "slint-build",
  "tempfile",
  "tokio",
+ "zbus 6.3.0",
 ]
 
 [[package]]

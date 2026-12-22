@@ -13,6 +13,7 @@ use gcal_core::recurrence::{
     Series, end_series_before, occurrences_before, remaining_series, shift_weekdays,
     single_instance, split_dates,
 };
+use gcal_core::reminders::{MAX_MINUTES, fire_times, popup_minutes};
 use gcal_core::schedule::{DayPart, ScheduleEntry, now_marker, schedule};
 use gcal_core::text::plain_text;
 use gcal_core::week::{WeekLayout, layout_days, local_day_start};
@@ -659,6 +660,28 @@ fn hour_label(hour: u32, twelve_hour: bool) -> String {
         hour => hour,
     };
     format!("{hour} {half}")
+}
+
+/// The text of an event's notification: when, and where.
+fn reminder_body(start: EventTime, end: EventTime, event: &Event, zone: Tz) -> String {
+    let when = match (start, end) {
+        (EventTime::Timed(start), EventTime::Timed(end)) => {
+            let day = start.with_timezone(&zone).date_naive();
+            let today = Utc::now().with_timezone(&zone).date_naive();
+            let range = format!("{} – {}", clock(start, zone), clock(end, zone));
+            if day == today {
+                range
+            } else {
+                format!("{}, {range}", day.format("%A %-d %B"))
+            }
+        }
+        (EventTime::AllDay(day), _) => format!("{}, all day", day.format("%A %-d %B")),
+        _ => String::new(),
+    };
+    match event.location.as_deref().filter(|l| !l.is_empty()) {
+        Some(location) => format!("{when}\n{location}"),
+        None => when,
+    }
 }
 
 /// Makes `model` equal to `rows` while touching only the rows that differ. Replacing a
@@ -1311,6 +1334,40 @@ fn event_resource(title: &str, start: EventTime, end: EventTime, zone: Tz) -> se
     })
 }
 
+/// An event's notification still to come.
+#[derive(Debug, Clone, PartialEq)]
+struct Upcoming {
+    at: DateTime<Utc>,
+    title: String,
+    body: String,
+}
+
+#[derive(Default)]
+struct Reminders {
+    /// Everything up to this moment was shown (or had passed before the app started).
+    checked: DateTime<Utc>,
+    /// When `upcoming` was last worked out: it is done again when the cache changes and
+    /// every hour, for events coming into its reach.
+    built: Option<DateTime<Utc>>,
+    /// Sorted by time.
+    upcoming: Vec<Upcoming>,
+}
+
+/// A notification is shown only while it is current: after the computer slept for
+/// hours, those that fell meanwhile are not all shown at once.
+const REMINDER_LATENESS: i64 = 15;
+
+/// Takes the notifications due by `now` off `upcoming`, oldest first, leaving out those
+/// more than `REMINDER_LATENESS` minutes late.
+fn take_due(reminders: &mut Reminders, now: DateTime<Utc>) -> Vec<Upcoming> {
+    let split = reminders.upcoming.partition_point(|u| u.at <= now);
+    let due: Vec<Upcoming> = reminders.upcoming.drain(..split).collect();
+    reminders.checked = reminders.checked.max(now);
+    due.into_iter()
+        .filter(|u| now - u.at <= Duration::minutes(REMINDER_LATENESS))
+        .collect()
+}
+
 struct View {
     ui: slint::Weak<AppWindow>,
     store: Store,
@@ -1323,6 +1380,8 @@ struct View {
     mini_month: Cell<NaiveDate>,
     mini_days: Rc<VecModel<MiniDay>>,
     span: Cell<Span>,
+    /// The notifications to show while the app runs (see `rebuild_reminders`).
+    reminders: RefCell<Reminders>,
     /// How many more pages of days the schedule shows, after scrolling to its end.
     /// Back to none when the user goes elsewhere.
     schedule_pages: Cell<i64>,
@@ -1455,6 +1514,7 @@ impl View {
                     ui.set_account_permissions(ModelRc::from(Rc::new(VecModel::from(rows))));
                 }
                 self.loaded.replace(loaded);
+                self.rebuild_reminders();
                 self.refresh();
             }
             Err(error) => self.show_error(&error),
@@ -1939,6 +1999,78 @@ impl View {
         self.mini_month.set(anchor);
         self.schedule_pages.set(0);
         self.refresh();
+    }
+
+    /// Works out the notifications of the coming four weeks (Google's longest lead) for
+    /// every calendar, shown in the window or not, as Google's own apps do.
+    fn rebuild_reminders(&self) {
+        let now = Utc::now();
+        let loaded = self.loaded.borrow();
+        let calendars = &loaded.calendars;
+        let from = now - Duration::days(1);
+        let to = now + Duration::minutes(MAX_MINUTES) + Duration::days(1);
+        let Ok(singles) = self
+            .store
+            .single_events_for_range(from.timestamp(), to.timestamp())
+        else {
+            return;
+        };
+        let index = loaded.calendar_index();
+        let mut instances = loaded.series.expand(from, to, |_| true);
+        instances.extend(singles.iter().filter_map(|e| {
+            let calendar = *index.get(&(e.account_id, e.calendar_id.as_str()))?;
+            single_instance(calendar, &e.event, from, to)
+        }));
+        let mut reminders = self.reminders.borrow_mut();
+        let checked = reminders.checked;
+        let mut upcoming = Vec::new();
+        for instance in &instances {
+            let defaults = &calendars[instance.key].entry.default_reminders;
+            let minutes = popup_minutes(instance.event, defaults);
+            for at in fire_times(instance.start, &minutes, self.zone) {
+                if at > checked {
+                    upcoming.push(Upcoming {
+                        at,
+                        title: instance
+                            .event
+                            .summary
+                            .clone()
+                            .filter(|t| !t.is_empty())
+                            .unwrap_or_else(|| "(No title)".to_owned()),
+                        body: reminder_body(
+                            instance.start,
+                            instance.end,
+                            instance.event,
+                            self.zone,
+                        ),
+                    });
+                }
+            }
+        }
+        upcoming.sort_by_key(|u| u.at);
+        upcoming.dedup();
+        reminders.upcoming = upcoming;
+        reminders.built = Some(now);
+    }
+
+    /// Shows the notifications that are due. Called every few seconds.
+    fn fire_reminders(&self) {
+        let now = Utc::now();
+        let stale = self
+            .reminders
+            .borrow()
+            .built
+            .is_none_or(|built| now - built >= Duration::hours(1));
+        if stale {
+            self.rebuild_reminders();
+        }
+        let due = take_due(&mut self.reminders.borrow_mut(), now);
+        for reminder in due {
+            let _ = self.commands.send(Command::Notify {
+                title: reminder.title,
+                body: reminder.body,
+            });
+        }
     }
 
     /// Reads the settings kept in the cache and shows them.
@@ -3161,7 +3293,7 @@ impl View {
 
 /// The app's name for the desktop: by it a window is matched with the launcher's
 /// entry and icon (`packaging/`, where the files carry the same name).
-const APP_ID: &str = "io.github.vsisl.gcal_client";
+pub(crate) const APP_ID: &str = "io.github.vsisl.gcal_client";
 
 pub fn run() -> Result<()> {
     let ui = AppWindow::new()?;
@@ -3184,6 +3316,11 @@ pub fn run() -> Result<()> {
         mini_days: Rc::default(),
         span: Cell::new(Span::Week),
         schedule_pages: Cell::new(0),
+        reminders: RefCell::new(Reminders {
+            // Nothing that fell before the app started is shown.
+            checked: Utc::now(),
+            ..Reminders::default()
+        }),
         drawn_today: Cell::new(None),
         days: Rc::default(),
         timed: Rc::default(),
@@ -3691,6 +3828,13 @@ pub fn run() -> Result<()> {
         }
     });
 
+    // Notifications, within a few seconds of their time.
+    let reminder_timer = Timer::default();
+    reminder_timer.start(TimerMode::Repeated, StdDuration::from_secs(5), {
+        let view = view.clone();
+        move || view.fire_reminders()
+    });
+
     // Without a connection, look for one more often than the usual sync does.
     let retry_timer = Timer::default();
     retry_timer.start(TimerMode::Repeated, OFFLINE_RETRY, {
@@ -3916,6 +4060,37 @@ mod tests {
             (date("2028-01-01"), 366)
         );
         assert_eq!(Span::Year.title(date("2026-11-18")), "2026");
+    }
+
+    #[test]
+    fn due_notifications_are_taken_once_and_late_ones_dropped() {
+        let at = |text: &str| text.parse::<DateTime<Utc>>().unwrap();
+        let upcoming = |time: &str, title: &str| Upcoming {
+            at: at(time),
+            title: title.into(),
+            body: String::new(),
+        };
+        let mut reminders = Reminders {
+            checked: at("2026-12-22T07:00:00Z"),
+            built: None,
+            upcoming: vec![
+                upcoming("2026-12-22T07:30:00Z", "long ago"),
+                upcoming("2026-12-22T08:50:00Z", "just now"),
+                upcoming("2026-12-22T09:00:00Z", "to come"),
+            ],
+        };
+        let due = take_due(&mut reminders, at("2026-12-22T08:55:00Z"));
+        assert_eq!(
+            due.iter().map(|u| u.title.as_str()).collect::<Vec<_>>(),
+            ["just now"]
+        );
+        assert_eq!(reminders.upcoming.len(), 1);
+        assert_eq!(reminders.checked, at("2026-12-22T08:55:00Z"));
+        assert!(take_due(&mut reminders, at("2026-12-22T08:56:00Z")).is_empty());
+        assert_eq!(
+            take_due(&mut reminders, at("2026-12-22T09:00:00Z")).len(),
+            1
+        );
     }
 
     #[test]

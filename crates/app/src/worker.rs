@@ -75,6 +75,11 @@ pub enum Command {
     /// Fetches the profile pictures of people the window shows, as known to `account`
     /// (its contacts, its organisation's directory, or its own profile), where a
     /// picture's address is not known yet. Each that is found goes to the window.
+    /// Shows a notification on the desktop: an event's reminder.
+    Notify {
+        title: String,
+        body: String,
+    },
     Pictures {
         account: AccountId,
         people: Vec<String>,
@@ -251,6 +256,8 @@ struct Worker {
     /// no pictures are fetched.
     picture_http: Option<HttpClient>,
     pictures: Rc<RefCell<PictureLookups>>,
+    /// The session bus, for the desktop's notifications; opened when first needed.
+    bus: Rc<RefCell<Option<zbus::Connection>>>,
 }
 
 /// What the worker knows of profile pictures while the app runs.
@@ -364,6 +371,7 @@ async fn run(ui: Weak<AppWindow>, mut commands: UnboundedReceiver<Command>) {
         cache: Rc::default(),
         suggesting: Rc::default(),
         pictures: Rc::default(),
+        bus: Rc::default(),
     };
     while let Some(command) = commands.recv().await {
         // Each command runs as its own task: a sign-in waiting on the browser must not
@@ -374,7 +382,10 @@ async fn run(ui: Weak<AppWindow>, mut commands: UnboundedReceiver<Command>) {
             // reload closes an open details card and forgets the series' occurrences.
             let reload = !matches!(
                 command,
-                Command::SyncAll | Command::SuggestGuests { .. } | Command::Pictures { .. }
+                Command::SyncAll
+                    | Command::SuggestGuests { .. }
+                    | Command::Pictures { .. }
+                    | Command::Notify { .. }
             );
             // A change the user asked for and did not get is said in a dialog, not in
             // the status line, where it is easily missed.
@@ -398,7 +409,8 @@ async fn run(ui: Weak<AppWindow>, mut commands: UnboundedReceiver<Command>) {
                 | Command::RemoveAccount(_)
                 | Command::Grant { .. }
                 | Command::SuggestGuests { .. }
-                | Command::Pictures { .. } => None,
+                | Command::Pictures { .. }
+                | Command::Notify { .. } => None,
                 _ => Some(worker.cache.lock().await),
             };
             let result = match command {
@@ -420,6 +432,13 @@ async fn run(ui: Weak<AppWindow>, mut commands: UnboundedReceiver<Command>) {
                     serial,
                 } => {
                     worker.suggest_guests(account, &query, serial).await;
+                    Ok(())
+                }
+                Command::Notify { title, body } => {
+                    // A desktop without a notification service is no error to show.
+                    if let Err(error) = worker.notify_desktop(&title, &body).await {
+                        eprintln!("A notification could not be shown: {error}");
+                    }
                     Ok(())
                 }
                 Command::Pictures { account, people } => {
@@ -948,6 +967,47 @@ impl Worker {
                 .ui
                 .upgrade_in_event_loop(|ui| ui.invoke_prefs_changed());
         }
+    }
+
+    /// Shows a notification through the desktop's notification service
+    /// (org.freedesktop.Notifications), under the app's name and icon.
+    async fn notify_desktop(&self, title: &str, body: &str) -> Result<()> {
+        use std::collections::HashMap;
+        use zbus::Variant as Value;
+        let existing = self.bus.borrow().clone();
+        let bus = match existing {
+            Some(bus) => bus,
+            None => {
+                let bus = zbus::Connection::session().await?;
+                self.bus.replace(Some(bus.clone()));
+                bus
+            }
+        };
+        let hints: HashMap<&str, Value> = HashMap::from([
+            ("desktop-entry", Value::from(crate::gui::APP_ID)),
+            ("category", Value::from("x-gnome.calendar")),
+        ]);
+        let actions: Vec<&str> = Vec::new();
+        // -1: the desktop decides how long it stays.
+        let body = (
+            "Calendar",
+            0u32,
+            crate::gui::APP_ID,
+            title,
+            body,
+            actions,
+            hints,
+            -1i32,
+        );
+        bus.call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "Notify",
+            &body,
+        )
+        .await?;
+        Ok(())
     }
 
     /// Syncs every account. The caller holds the cache lock.
