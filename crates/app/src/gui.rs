@@ -3919,6 +3919,19 @@ pub fn run(hidden: bool) -> Result<()> {
         }
     });
 
+    ui.set_start_at_login(crate::autostart::enabled());
+    ui.on_start_at_login_chosen({
+        let view = view.clone();
+        move |on| {
+            if let Err(error) = crate::autostart::set(on) {
+                view.show_error(&error.context("starting at login could not be set"));
+                if let Some(ui) = view.ui.upgrade() {
+                    ui.set_start_at_login(crate::autostart::enabled());
+                }
+            }
+        }
+    });
+
     if !(hidden && keep_running) {
         ui.show()?;
     }

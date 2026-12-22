@@ -897,6 +897,9 @@ export component AppWindow inherits Window {
     // Whether the app goes on running, for notifications, when its window is closed.
     in-out property <bool> keep-running;
     callback keep-running-chosen(bool);
+    // Whether the app starts at login (with its tray icon only).
+    in-out property <bool> start-at-login;
+    callback start-at-login-chosen(bool);
     // The app's own version, shown at the foot of the settings.
     in property <string> app-version;
     callback week-start-chosen(int);
@@ -4239,6 +4242,15 @@ export component AppWindow inherits Window {
                         toggled => {
                             root.keep-running = !root.keep-running;
                             root.keep-running-chosen(root.keep-running);
+                        }
+                    }
+
+                    CheckRow {
+                        text: @tr("Start when I log in");
+                        checked: root.start-at-login;
+                        toggled => {
+                            root.start-at-login = !root.start-at-login;
+                            root.start-at-login-chosen(root.start-at-login);
                         }
                     }
 
