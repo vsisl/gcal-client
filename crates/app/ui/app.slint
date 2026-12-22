@@ -709,6 +709,8 @@ export component AppWindow inherits Window {
     changed month-capacity => {
         root.month-resized();
     }
+    // The schedule was scrolled near its end.
+    callback schedule-end-reached();
     // A cell of the month view was chosen: show that day.
     callback open-day(int);
     in property <[TimedItem]> timed;
@@ -2320,6 +2322,13 @@ export component AppWindow inherits Window {
                         visible: root.is-schedule;
                         interactive: false;
                         content-height: agenda.preferred-height;
+
+                        // Near the end, ask for more days: the web's schedule has no end.
+                        changed viewport-y => {
+                            if (root.is-schedule && self.height - self.viewport-y > self.viewport-height - 400px) {
+                                root.schedule-end-reached();
+                            }
+                        }
 
                         agenda := VerticalLayout {
                             alignment: start;

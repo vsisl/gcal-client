@@ -283,10 +283,16 @@ impl Span {
     /// The week view snaps to the start of the week, the month view shows the whole weeks
     /// that cover the month, and the others begin on the day itself.
     fn range(self, anchor: NaiveDate) -> (NaiveDate, i64) {
+        self.range_extended(anchor, 0)
+    }
+
+    /// As `range`, with the schedule `pages` times `SCHEDULE_DAYS` longer: it grows as
+    /// the user scrolls to its end, like the web's, which has no end.
+    fn range_extended(self, anchor: NaiveDate, pages: i64) -> (NaiveDate, i64) {
         match self {
             Span::Day => (anchor, 1),
             Span::FourDays => (anchor, prefs().custom_days),
-            Span::Schedule => (anchor, SCHEDULE_DAYS),
+            Span::Schedule => (anchor, SCHEDULE_DAYS * (1 + pages)),
             Span::Week => (week_start_of(anchor), 7),
             Span::Year => {
                 let first = anchor.with_ordinal(1).unwrap_or(anchor);
@@ -1291,6 +1297,9 @@ struct View {
     mini_month: Cell<NaiveDate>,
     mini_days: Rc<VecModel<MiniDay>>,
     span: Cell<Span>,
+    /// How many more pages of days the schedule shows, after scrolling to its end.
+    /// Back to none when the user goes elsewhere.
+    schedule_pages: Cell<i64>,
     /// The date the day headers were last drawn for, to notice midnight passing.
     drawn_today: Cell<Option<NaiveDate>>,
     days: Rc<VecModel<DayHeader>>,
@@ -1345,7 +1354,9 @@ struct View {
 impl View {
     /// The first day shown and how many days are.
     fn range(&self) -> (NaiveDate, i64) {
-        self.span.get().range(self.anchor.get())
+        self.span
+            .get()
+            .range_extended(self.anchor.get(), self.schedule_pages.get())
     }
 
     fn today(&self) -> NaiveDate {
@@ -1878,12 +1889,14 @@ impl View {
         let anchor = shown_dates(anchor);
         self.anchor.set(anchor);
         self.mini_month.set(anchor);
+        self.schedule_pages.set(0);
         self.refresh();
     }
 
     /// Changes the view and remembers it: the app opens on the view it was closed with.
     fn set_span(&self, span: Span) {
         self.span.set(span);
+        self.schedule_pages.set(0);
         if let Some(index) = Span::ALL.iter().position(|s| *s == span) {
             let _ = self.store.set_setting(LAST_VIEW, &index.to_string());
         }
@@ -3108,6 +3121,7 @@ pub fn run() -> Result<()> {
         mini_month: Cell::new(Utc::now().with_timezone(&zone).date_naive()),
         mini_days: Rc::default(),
         span: Cell::new(Span::Week),
+        schedule_pages: Cell::new(0),
         drawn_today: Cell::new(None),
         days: Rc::default(),
         timed: Rc::default(),
@@ -3435,6 +3449,17 @@ pub fn run() -> Result<()> {
                 None => ui.set_goto_error(
                     "That is not a date this understands. Try 17.11.2026 or 2026-11-17.".into(),
                 ),
+            }
+        }
+    });
+    ui.on_schedule_end_reached({
+        let view = view.clone();
+        move || {
+            // A bound, so that a stuck scroll cannot make the list grow for ever:
+            // about two years.
+            if view.span.get() == Span::Schedule && view.schedule_pages.get() < 24 {
+                view.schedule_pages.set(view.schedule_pages.get() + 1);
+                view.refresh();
             }
         }
     });
@@ -3807,6 +3832,17 @@ mod tests {
             (date("2028-01-01"), 366)
         );
         assert_eq!(Span::Year.title(date("2026-11-18")), "2026");
+    }
+
+    #[test]
+    fn only_the_schedule_grows_by_pages() {
+        let day = date("2026-12-21");
+        assert_eq!(
+            Span::Schedule.range_extended(day, 2),
+            (day, 3 * SCHEDULE_DAYS)
+        );
+        assert_eq!(Span::Week.range_extended(day, 2), Span::Week.range(day));
+        assert_eq!(Span::Day.range_extended(day, 5), (day, 1));
     }
 
     #[test]
