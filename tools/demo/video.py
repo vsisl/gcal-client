@@ -206,7 +206,7 @@ pause("The account and its picture are in the side panel.")
 if named(TITLE) or named(RENAMED) or items("AT demo"):
     sys.exit("video: an \"AT demo\" event of an earlier run is still there; delete it by hand first")
 same_app()
-key("c")
+key("C")
 type_slowly(TITLE)
 key(ENTER)
 must("created at Google", lambda: len(named(TITLE)) == 1)
@@ -273,7 +273,7 @@ must("calendar removed at Google", lambda: calendar(HOLIDAYS) is None)
 pause("Show on the web that it is off the list (refresh).")
 
 # 3. Suggestions from the contacts and the other contacts, in a new event's editor.
-key("c")
+key("C")
 type_slowly("AT demo guests")
 click("Button", "More options")
 suggest(CONTACT)
@@ -299,7 +299,7 @@ time.sleep(1)
 pause("The settings show the directory as allowed.")
 key(ESC)
 
-key("c")
+key("C")
 type_slowly("AT demo directory")
 click("Button", "More options")
 # The suggestions come from the account of the event's calendar: the Workspace one. A

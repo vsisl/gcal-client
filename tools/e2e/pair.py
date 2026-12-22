@@ -201,7 +201,7 @@ def run():
     global created, uid
     # 1. The organiser invites the guest.
     common.use(*ORGANISER)
-    key("c")
+    key("C")
     for ch in NAME: key(ch)
     click("Button", "More options")
     click("TextInput", HINT)

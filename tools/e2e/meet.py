@@ -19,7 +19,7 @@ def link():
 
 time.sleep(4)
 key("m")
-key("c")
+key("C")
 for ch in "AT meet": key(ch)
 click("Button", "More options")
 click("Checkbox", BOX)

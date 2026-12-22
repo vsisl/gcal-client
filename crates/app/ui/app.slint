@@ -643,6 +643,37 @@ component RadioRow inherits Rectangle {
     }
 }
 
+// One column of the keyboard shortcuts: group headings and lines of keys.
+component ShortcutColumn inherits VerticalLayout {
+    in property <[{head: bool, keys: string, what: string}]> lines;
+    alignment: start;
+    spacing: 6px;
+    width: 50%;
+    for line in root.lines: HorizontalLayout {
+        spacing: 12px;
+        padding-top: line.head ? 8px : 0px;
+        if line.head: Text {
+            text: line.what;
+            font-size: 14px;
+            font-weight: 600;
+            color: Theme.text;
+        }
+        if !line.head: Text {
+            width: 140px;
+            text: line.keys;
+            font-size: 13px;
+            font-weight: 600;
+            color: Theme.text;
+        }
+        if !line.head: Text {
+            text: line.what;
+            font-size: 13px;
+            color: Theme.text;
+            wrap: word-wrap;
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     title: "gcal-client";
     icon: @image-url("../../../packaging/io.github.vsisl.gcal_client.svg");
@@ -1145,6 +1176,15 @@ export component AppWindow inherits Window {
                 root.set-hour-height(48px);
                 return accept;
             }
+            // Ctrl+Z and Ctrl+/ as on the web, beside z and ?.
+            if (event.modifiers.control && (event.text == "z" || event.text == "Z") && root.toast != "" && root.toast-undo && !root.settings-visible && !root.help-visible) {
+                root.undo();
+                return accept;
+            }
+            if (event.modifiers.control && event.text == "/" && !root.settings-visible) {
+                root.help-visible = !root.help-visible;
+                return accept;
+            }
             if (event.modifiers.control || event.modifiers.alt || event.modifiers.meta) {
                 return reject;
             }
@@ -1204,8 +1244,21 @@ export component AppWindow inherits Window {
                 root.editor-requested(root.detail-instance);
                 return accept;
             }
+            // As on the web: c opens the full editor, Shift+C the small card for a timed
+            // event and q the small card for an all-day one.
             if (event.text == "c") {
                 root.ask-draft(-1, 0, false, 0, root.width / 2 - 200px, root.height / 3);
+                if (root.draft-visible) {
+                    root.editor-from-draft("", root.draft-calendar);
+                }
+                return accept;
+            }
+            if (event.text == "C") {
+                root.ask-draft(-1, 0, false, 0, root.width / 2 - 200px, root.height / 3);
+                return accept;
+            }
+            if (event.text == "q") {
+                root.ask-draft(-1, 0, true, 0, root.width / 2 - 200px, root.height / 3);
                 return accept;
             }
             if (event.text == "z" && root.toast != "" && root.toast-undo) {
@@ -4343,7 +4396,7 @@ export component AppWindow inherits Window {
             }
         }
         if root.help-visible: Rectangle {
-            width: Math.min(380px, root.width - 24px);
+            width: Math.min(800px, root.width - 24px);
             height: Math.min(shortcuts.preferred-height, root.height - 24px);
             background: Theme.card;
             border-radius: 12px;
@@ -4372,42 +4425,45 @@ export component AppWindow inherits Window {
                     height: 6px;
                 }
 
-                for line in [
-                    { keys: "t", what: @tr("Today") },
-                    { keys: "j / n", what: @tr("Next period") },
-                    { keys: "k / p", what: @tr("Previous period") },
-                    { keys: "d / 1", what: @tr("Day view") },
-                    { keys: "w / 2", what: @tr("Week view") },
-                    { keys: "m / 3", what: @tr("Month view") },
-                    { keys: "x / 4", what: @tr("Custom view (a few days)") },
-                    { keys: "a / 5", what: @tr("Schedule view") },
-                    { keys: "y / 6", what: @tr("Year view") },
-                    { keys: "r", what: @tr("Refresh") },
-                    { keys: "g", what: @tr("Go to a date") },
-                    { keys: "c", what: @tr("Create an event") },
-                    { keys: "e", what: @tr("Edit the open event") },
-                    { keys: "Ctrl+S", what: @tr("Save in the editor") },
-                    { keys: "s", what: @tr("Settings") },
-                    { keys: "Ctrl + / −", what: @tr("Zoom the day columns (also Ctrl and the wheel)") },
-                    { keys: "Ctrl+0", what: @tr("Usual zoom") },
-                    { keys: "Esc", what: @tr("Close event details") },
-                    { keys: "Delete", what: @tr("Delete the open event") },
-                    { keys: "z", what: @tr("Undo the last change") },
-                    { keys: "?", what: @tr("Show or hide this list") },
-                ]: HorizontalLayout {
-                    spacing: 12px;
-                    Text {
-                        width: 70px;
-                        text: line.keys;
-                        font-size: 13px;
-                        font-weight: 600;
-                        color: Theme.text;
+                // In the web's groups and words, in two columns; the app's own keys
+                // (refresh, zoom) last.
+                HorizontalLayout {
+                    spacing: 24px;
+                    ShortcutColumn {
+                        lines: [
+                            { head: true, what: @tr("Navigation") },
+                            { keys: "k / p", what: @tr("Previous period") },
+                            { keys: "j / n", what: @tr("Next period") },
+                            { keys: "t", what: @tr("Today") },
+                            { keys: "g", what: @tr("Go to date") },
+                            { head: true, what: @tr("Views") },
+                            { keys: "1 / d", what: @tr("Day view") },
+                            { keys: "2 / w", what: @tr("Week view") },
+                            { keys: "3 / m", what: @tr("Month view") },
+                            { keys: "4 / x", what: @tr("Custom view") },
+                            { keys: "5 / a", what: @tr("Schedule view") },
+                            { keys: "6 / y", what: @tr("Year view") },
+                            { head: true, what: @tr("Actions") },
+                            { keys: "c", what: @tr("Create event") },
+                            { keys: "e", what: @tr("Edit event") },
+                            { keys: "Backspace / Delete", what: @tr("Delete event") },
+                            { keys: "Ctrl+Z / z", what: @tr("Undo last action (if possible)") },
+                            { keys: "Esc", what: @tr("Back to calendar view") },
+                            { keys: "Ctrl+S / Ctrl+Enter", what: @tr("Save event") },
+                        ];
                     }
 
-                    Text {
-                        text: line.what;
-                        font-size: 13px;
-                        color: Theme.text;
+                    ShortcutColumn {
+                        lines: [
+                            { head: true, what: @tr("Application") },
+                            { keys: "q", what: @tr("Open create dialogue (all-day event)") },
+                            { keys: "Shift+C", what: @tr("Open create dialogue (timed event)") },
+                            { keys: "s", what: @tr("Settings") },
+                            { keys: "Ctrl+/ or ?", what: @tr("Open shortcut Help") },
+                            { keys: "r", what: @tr("Refresh") },
+                            { keys: "Ctrl + / −", what: @tr("Zoom the day columns (also Ctrl and the wheel)") },
+                            { keys: "Ctrl+0", what: @tr("Usual zoom") },
+                        ];
                     }
                 }
             }
