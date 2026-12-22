@@ -87,3 +87,13 @@ it is not staged on this branch.
 
 Scope is large; items not reached are left in `plans/` and as issues, and the report
 says so.
+
+## Outcome (2026-12-22)
+
+Done: parts 1 and 2 entirely except translation of Rust strings (Slint 1.18 has no
+`tr!` for Rust) and dark-theme event colours (would need the web account's theme
+changed); part 3 search, own calendars, export, secondary zone; part 4 date and time
+pickers. Left as issues: .ics import, recently deleted, custom repeat rules, moving an
+event to another calendar, a note with an RSVP, rooms, find a time, opening the event
+from a notification. Details in `plans/m2-remaining.md`, `plans/m5-desktop.md`,
+`plans/m7-calendars.md`.
