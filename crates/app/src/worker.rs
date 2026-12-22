@@ -214,9 +214,11 @@ pub enum CalendarChange {
     },
 }
 
-/// Starts the worker thread and returns the channel for sending it commands.
-pub fn spawn(ui: Weak<AppWindow>) -> UnboundedSender<Command> {
+/// Starts the worker thread and returns the channel for sending it commands, and the
+/// answer to whether this copy of the app is the only one (see `instance::serve`).
+pub fn spawn(ui: Weak<AppWindow>) -> (UnboundedSender<Command>, std::sync::mpsc::Receiver<bool>) {
     let (sender, receiver) = unbounded_channel();
+    let (claimed, claim) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("worker".into())
         .spawn(move || {
@@ -225,10 +227,10 @@ pub fn spawn(ui: Weak<AppWindow>) -> UnboundedSender<Command> {
                 .build()
                 .expect("cannot start the background runtime");
             let tasks = tokio::task::LocalSet::new();
-            runtime.block_on(tasks.run_until(run(ui, receiver)));
+            runtime.block_on(tasks.run_until(run(ui, receiver, claimed)));
         })
         .expect("cannot start the background thread");
-    sender
+    (sender, claim)
 }
 
 /// What the worker is doing right now. Several commands can run at once, so the status
@@ -284,7 +286,9 @@ struct Worker {
     pictures: Rc<RefCell<PictureLookups>>,
     /// The session bus, for the desktop's notifications, and whether the notification
     /// service reads markup in a notification's text; found out when first needed.
-    bus: Rc<RefCell<Option<(zbus::Connection, bool)>>>,
+    /// Held while a notification is sent, so that a burst of them opens one
+    /// connection and sends them one after another.
+    bus: Rc<Mutex<Option<(zbus::Connection, bool)>>>,
 }
 
 /// What the worker knows of profile pictures while the app runs.
@@ -381,14 +385,18 @@ impl std::fmt::Display for Superseded {
 
 impl std::error::Error for Superseded {}
 
-async fn run(ui: Weak<AppWindow>, mut commands: UnboundedReceiver<Command>) {
+async fn run(
+    ui: Weak<AppWindow>,
+    mut commands: UnboundedReceiver<Command>,
+    claimed: std::sync::mpsc::Sender<bool>,
+) {
     let http = HttpClient::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .build()
         .unwrap_or_default();
     let picture_http = gcal_google::picture_http_client(CONNECT_TIMEOUT, REQUEST_TIMEOUT).ok();
-    tokio::task::spawn_local(crate::instance::serve(ui.clone()));
+    tokio::task::spawn_local(crate::instance::serve(ui.clone(), claimed));
     let worker = Worker {
         ui,
         http,
@@ -1008,8 +1016,8 @@ impl Worker {
         use zbus::Variant as Value;
         const SERVICE: &str = "org.freedesktop.Notifications";
         const PATH: &str = "/org/freedesktop/Notifications";
-        let existing = self.bus.borrow().clone();
-        let (bus, markup) = match existing {
+        let mut held = self.bus.lock().await;
+        let (bus, markup) = match held.clone() {
             Some(found) => found,
             None => {
                 let bus = zbus::Connection::session().await?;
@@ -1019,7 +1027,7 @@ impl Worker {
                     .body()
                     .deserialize()?;
                 let markup = capabilities.iter().any(|c| c == "body-markup");
-                self.bus.replace(Some((bus.clone(), markup)));
+                *held = Some((bus.clone(), markup));
                 (bus, markup)
             }
         };
@@ -1046,8 +1054,13 @@ impl Worker {
             hints,
             -1i32,
         );
-        bus.call_method(Some(SERVICE), PATH, Some(SERVICE), "Notify", &message)
-            .await?;
+        // A notification service that does not answer must not hold up the ones after.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            bus.call_method(Some(SERVICE), PATH, Some(SERVICE), "Notify", &message),
+        )
+        .await
+        .context("the notification service did not answer")??;
         Ok(())
     }
 

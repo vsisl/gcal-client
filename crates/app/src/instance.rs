@@ -74,22 +74,43 @@ impl Activation {
 }
 
 /// Takes the app's name on the session bus and answers `Activate` while the app runs.
-/// Runs on the worker's runtime.
-pub async fn serve(ui: slint::Weak<AppWindow>) {
+/// Runs on the worker's runtime. `claimed` is told whether this copy got the name:
+/// it is asked for without letting anyone take it over and without waiting in a
+/// queue, so of two copies started at once only one gets it. Without a session bus
+/// there is nobody to ask, and the copy runs.
+pub async fn serve(ui: slint::Weak<AppWindow>, claimed: std::sync::mpsc::Sender<bool>) {
+    use zbus::fdo::{RequestNameFlags, RequestNameReply};
     if cfg!(feature = "ui-testing") {
+        let _ = claimed.send(true);
         return;
     }
-    let connection = zbus::connection::Builder::session()
+    let connection = match zbus::connection::Builder::session()
         .serve_at(PATH, Activation { ui })
-        .name(APP_ID)
         .build()
-        .await;
-    match connection {
-        // The connection answers as long as it exists.
-        Ok(connection) => {
-            std::future::pending::<()>().await;
-            drop(connection);
+        .await
+    {
+        Ok(connection) => connection,
+        Err(error) => {
+            eprintln!("Another start of the app cannot find this one: {error}");
+            let _ = claimed.send(true);
+            return;
         }
-        Err(error) => eprintln!("Another start of the app cannot find this one: {error}"),
+    };
+    let reply = connection
+        .request_name_with_flags(APP_ID, RequestNameFlags::DO_NOT_QUEUE)
+        .await;
+    let ours = match reply {
+        Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => true,
+        Ok(_) | Err(zbus::Error::NameTaken) => false,
+        Err(error) => {
+            eprintln!("Another start of the app cannot find this one: {error}");
+            true
+        }
+    };
+    let _ = claimed.send(ours);
+    if ours {
+        // The connection answers as long as it exists.
+        std::future::pending::<()>().await;
+        drop(connection);
     }
 }

@@ -3711,7 +3711,16 @@ pub fn run(hidden: bool) -> Result<()> {
         eprintln!("The desktop was not told the app's name: {error}");
     }
     let zone = local_zone();
-    let commands = worker::spawn(ui.as_weak());
+    let (commands, claim) = worker::spawn(ui.as_weak());
+    // Another copy that got the app's name first shows its window instead; this one
+    // ends before showing anything. No answer in time counts as being alone.
+    if !claim
+        .recv_timeout(StdDuration::from_secs(5))
+        .unwrap_or(true)
+    {
+        crate::instance::activate_running();
+        return Ok(());
+    }
     let view = Rc::new(View {
         ui: ui.as_weak(),
         store: open_store()?,
