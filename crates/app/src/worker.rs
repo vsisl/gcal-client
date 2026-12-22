@@ -75,6 +75,12 @@ pub enum Command {
     /// Fetches the profile pictures of people the window shows, as known to `account`
     /// (its contacts, its organisation's directory, or its own profile), where a
     /// picture's address is not known yet. Each that is found goes to the window.
+    /// Makes, renames, recolours or deletes a calendar of `account`, then fetches the
+    /// list again.
+    ManageCalendar {
+        account: AccountId,
+        change: CalendarChange,
+    },
     /// Shows a notification on the desktop: an event's reminder.
     Notify {
         title: String,
@@ -185,6 +191,26 @@ pub enum Deletion {
         series_id: String,
         recurrence: Vec<String>,
         etag: Option<String>,
+    },
+}
+
+/// A change to one of an account's calendars.
+#[derive(Debug, Clone)]
+pub enum CalendarChange {
+    Create {
+        name: String,
+    },
+    Rename {
+        calendar_id: String,
+        name: String,
+    },
+    /// One of Google's 24 calendar colours, 1 to 24.
+    Color {
+        calendar_id: String,
+        color_id: u32,
+    },
+    Delete {
+        calendar_id: String,
     },
 }
 
@@ -399,6 +425,7 @@ async fn run(ui: Weak<AppWindow>, mut commands: UnboundedReceiver<Command>) {
                 Command::RestoreEvent { .. } => Some("The event could not be brought back."),
                 Command::Subscribe { .. } => Some("The calendar was not added."),
                 Command::Unsubscribe { .. } => Some("The calendar was not removed from the list."),
+                Command::ManageCalendar { .. } => Some("The calendar was not changed."),
                 _ => None,
             };
             // Changes run one at a time, in the order they were asked for, and never
@@ -435,6 +462,9 @@ async fn run(ui: Weak<AppWindow>, mut commands: UnboundedReceiver<Command>) {
                 } => {
                     worker.suggest_guests(account, &query, serial).await;
                     Ok(())
+                }
+                Command::ManageCalendar { account, change } => {
+                    worker.manage_calendar(account, change).await
                 }
                 Command::Notify { title, body } => {
                     // A desktop without a notification service is no error to show.
@@ -1408,6 +1438,45 @@ impl Worker {
             let done = if add { "added" } else { "removed" };
             self.activity.borrow_mut().error = Some(format!(
                 "The calendar was {done} at Google, but the list could not be fetched \
+                 again ({error:#}). Choose Refresh to try again."
+            ));
+        }
+        Ok(())
+    }
+
+    async fn manage_calendar(&self, account: AccountId, change: CalendarChange) -> Result<()> {
+        self.clear_error();
+        let saving = self.start(|activity| &mut activity.saving);
+        let client = self.account_client(&open_store()?, account).await?;
+        let answer = match &change {
+            CalendarChange::Create { name } => {
+                let zone = iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".into());
+                client.create_calendar(name, &zone).await.map(|_| ())
+            }
+            CalendarChange::Rename { calendar_id, name } => {
+                client.rename_calendar(calendar_id, name).await
+            }
+            CalendarChange::Color {
+                calendar_id,
+                color_id,
+            } => client.set_calendar_color(calendar_id, *color_id).await,
+            CalendarChange::Delete { calendar_id } => client.delete_calendar(calendar_id).await,
+        };
+        match answer {
+            Ok(()) => {}
+            // Deleted already: that is what was wanted.
+            Err(ApiError::Gone) if matches!(change, CalendarChange::Delete { .. }) => {}
+            Err(ApiError::Gone) => bail!("Google no longer knows this calendar."),
+            Err(other) => return Err(other.into()),
+        }
+        drop(saving);
+        if matches!(change, CalendarChange::Rename { .. }) {
+            open_store()?.forget_calendar_list_sync_token(account)?;
+        }
+        // Done at Google; the sidebar shows it once the list is fetched again.
+        if let Err(error) = self.sync_accounts().await {
+            self.activity.borrow_mut().error = Some(format!(
+                "The calendar was changed at Google, but the list could not be fetched \
                  again ({error:#}). Choose Refresh to try again."
             ));
         }

@@ -25,7 +25,7 @@ use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMo
 
 use crate::editor::{self, Form, Kept};
 use crate::open_store;
-use crate::worker::{self, Command, Deletion, Edit};
+use crate::worker::{self, CalendarChange, Command, Deletion, Edit};
 use tokio::sync::mpsc::UnboundedSender;
 
 slint::include_modules!();
@@ -1609,6 +1609,8 @@ impl View {
                 color: FALLBACK_COLOR,
                 shown: true,
                 removable: false,
+                owned: false,
+                primary: false,
             });
             for calendar in calendars.iter().filter(|c| c.account_id == account.id) {
                 let entry = &calendar.entry;
@@ -1624,6 +1626,8 @@ impl View {
                         .unwrap_or(FALLBACK_COLOR),
                     shown: calendar.shown,
                     removable: can_leave_list(entry),
+                    owned: entry.access_role.as_deref() == Some("owner"),
+                    primary: entry.primary,
                 });
             }
         }
@@ -2042,6 +2046,26 @@ impl View {
             }
             Err(error) => self.show_error(&error.into()),
         }
+    }
+
+    /// Shows one calendar and hides every other, as the web's "Display this only".
+    fn show_only(&self, account: AccountId, calendar_id: &str) {
+        let mut loaded = self.loaded.borrow_mut();
+        for calendar in loaded.calendars.iter_mut() {
+            let shown = calendar.account_id == account && calendar.entry.id == calendar_id;
+            if calendar.shown != shown {
+                if let Err(error) =
+                    self.store
+                        .set_calendar_shown(calendar.account_id, &calendar.entry.id, shown)
+                {
+                    drop(loaded);
+                    return self.show_error(&error.into());
+                }
+                calendar.shown = shown;
+            }
+        }
+        drop(loaded);
+        self.refresh();
     }
 
     fn show(&self, anchor: NaiveDate) {
@@ -3875,6 +3899,70 @@ pub fn run(hidden: bool) -> Result<()> {
     ui.on_subscribe_typed({
         let view = view.clone();
         move |text, account| view.suggest_owners(&text, AccountId::from(account))
+    });
+    ui.set_calendar_palette(ModelRc::from(Rc::new(VecModel::from(
+        gcal_core::colors::calendar_palette()
+            .map(|(id, color, name)| PaletteColor {
+                id: id as i32,
+                color: parse_color(color).unwrap_or(FALLBACK_COLOR),
+                name: name.into(),
+            })
+            .collect::<Vec<_>>(),
+    ))));
+    let manage = {
+        let commands = commands.clone();
+        move |account: i32, change: CalendarChange| {
+            let _ = commands.send(Command::ManageCalendar {
+                account: AccountId::from(account),
+                change,
+            });
+        }
+    };
+    ui.on_create_calendar({
+        let manage = manage.clone();
+        move |account, name| {
+            let name = name.trim().to_owned();
+            if !name.is_empty() {
+                manage(account, CalendarChange::Create { name });
+            }
+        }
+    });
+    ui.on_calendar_rename({
+        let manage = manage.clone();
+        move |account, calendar_id, name| {
+            let name = name.trim().to_owned();
+            if !name.is_empty() {
+                let calendar_id = calendar_id.into();
+                manage(account, CalendarChange::Rename { calendar_id, name });
+            }
+        }
+    });
+    ui.on_calendar_color({
+        let manage = manage.clone();
+        move |account, calendar_id, color_id| {
+            if (1..=24).contains(&color_id) {
+                let calendar_id = calendar_id.into();
+                let color_id = color_id as u32;
+                manage(
+                    account,
+                    CalendarChange::Color {
+                        calendar_id,
+                        color_id,
+                    },
+                );
+            }
+        }
+    });
+    ui.on_calendar_delete({
+        let manage = manage.clone();
+        move |account, calendar_id| {
+            let calendar_id = calendar_id.into();
+            manage(account, CalendarChange::Delete { calendar_id });
+        }
+    });
+    ui.on_calendar_only({
+        let view = view.clone();
+        move |account, calendar_id| view.show_only(AccountId::from(account), &calendar_id)
     });
     ui.on_subscribe_calendar({
         let commands = commands.clone();

@@ -222,6 +222,16 @@ export struct SidebarRow {
     shown: bool,
     // A calendar the account subscribed to: it can be taken off the list again.
     removable: bool,
+    // The account owns it: it can be renamed, and deleted unless it is the main one.
+    owned: bool,
+    primary: bool,
+}
+
+// One of Google's 24 calendar colours.
+export struct PaletteColor {
+    id: int,
+    color: color,
+    name: string,
 }
 
 export enum StatusKind {
@@ -898,6 +908,17 @@ export component AppWindow inherits Window {
     callback subscribe-typed(string, int);
     // Account, and what was typed: a colleague's address or a calendar's identifier.
     callback subscribe-calendar(int, string);
+    // A new calendar of the account's own, by name.
+    callback create-calendar(int, string);
+    // The options of one calendar (the ⋮ of its row), as on the web.
+    in-out property <bool> options-visible;
+    in-out property <SidebarRow> options-row;
+    in-out property <bool> options-confirm-delete;
+    in property <[PaletteColor]> calendar-palette;
+    callback calendar-only(int, string);
+    callback calendar-color(int, string, int);
+    callback calendar-rename(int, string, string);
+    callback calendar-delete(int, string);
     // Account and calendar: off the account's list.
     callback unsubscribe-calendar(int, string);
     // The calendar whose removal from the list is being confirmed in the sidebar, as
@@ -1209,6 +1230,13 @@ export component AppWindow inherits Window {
                 // Keys its field did not take.
                 if (event.text == Key.Escape) {
                     root.subscribe-email = "";
+                }
+                return accept;
+            }
+            if (root.options-visible) {
+                // Keys its field did not take.
+                if (event.text == Key.Escape) {
+                    root.options-visible = false;
                 }
                 return accept;
             }
@@ -1787,6 +1815,22 @@ export component AppWindow inherits Window {
                                     vertical-alignment: center;
                                     overflow: elide;
                                     horizontal-stretch: 1;
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    TextButton {
+                                        text: "⋮";
+                                        height: 24px;
+                                        width: 24px;
+                                        text-color: Theme.text-dim;
+                                        accessible-label: @tr("Options for {}", row.text);
+                                        clicked => {
+                                            root.options-row = row;
+                                            root.options-confirm-delete = false;
+                                            root.options-visible = true;
+                                        }
+                                    }
                                 }
 
                                 // A subscribed calendar can leave the list, asked twice.
@@ -4090,6 +4134,41 @@ export component AppWindow inherits Window {
                     }
                 }
 
+                Text {
+                    text: @tr("Or a new calendar of your own:");
+                    font-size: 13px;
+                    color: Theme.text-dim;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    create-field := Field {
+                        hint: @tr("Name of the new calendar");
+                        property <string> typed;
+                        edited(text) => {
+                            self.typed = text;
+                        }
+                        accepted(text) => {
+                            if (text != "") {
+                                root.create-calendar(root.subscribe-account, text);
+                                root.subscribe-email = "";
+                            }
+                        }
+                    }
+
+                    TextButton {
+                        text: @tr("Create");
+                        height: 36px;
+                        outlined: true;
+                        clicked => {
+                            if (create-field.typed != "") {
+                                root.create-calendar(root.subscribe-account, create-field.typed);
+                                root.subscribe-email = "";
+                            }
+                        }
+                    }
+                }
+
                 HorizontalLayout {
                     alignment: end;
                     spacing: 4px;
@@ -4109,6 +4188,165 @@ export component AppWindow inherits Window {
                             if (subscribe-field.typed != "") {
                                 root.subscribe-calendar(root.subscribe-account, subscribe-field.typed);
                                 root.subscribe-email = "";
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // A calendar's options, as the web's menu of a calendar has them.
+        if root.options-visible: TouchArea {
+            clicked => {
+                root.options-visible = false;
+            }
+        }
+        if root.options-visible: Rectangle {
+            width: Math.min(340px, root.width - 24px);
+            height: Math.min(options-box.preferred-height, root.height - 24px);
+            background: Theme.card;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Theme.line;
+            drop-shadow-blur: 24px;
+            drop-shadow-offset-y: 6px;
+            drop-shadow-color: #00000040;
+            clip: true;
+            accessible-role: groupbox;
+            accessible-label: @tr("Options for {}", root.options-row.text);
+
+            TouchArea { }
+
+            options-box := VerticalLayout {
+                padding: 20px;
+                padding-bottom: 12px;
+                spacing: 10px;
+
+                Text {
+                    text: root.options-row.text;
+                    font-size: 18px;
+                    color: Theme.text;
+                    overflow: elide;
+                }
+
+                HorizontalLayout {
+                    alignment: start;
+                    TextButton {
+                        text: @tr("Display this only");
+                        outlined: true;
+                        clicked => {
+                            root.calendar-only(root.options-row.account-id, root.options-row.calendar-id);
+                            root.options-visible = false;
+                        }
+                    }
+                }
+
+                // The 24 colours, six to a row as on the web.
+                Rectangle {
+                    height: 4 * 36px;
+                    for swatch[i] in root.calendar-palette: Rectangle {
+                        x: Math.mod(i, 6) * 40px + 4px;
+                        y: Math.floor(i / 6) * 36px + 4px;
+                        width: 28px;
+                        height: 28px;
+                        border-radius: 14px;
+                        background: swatch.color;
+                        border-width: swatch-touch.has-hover ? 2px : 0px;
+                        border-color: Theme.text;
+                        accessible-role: button;
+                        accessible-label: @tr("{}, set calendar colour", swatch.name);
+                        accessible-action-default => {
+                            swatch-touch.clicked();
+                        }
+                        // The calendar's colour now, as the web marks it.
+                        if swatch.color == root.options-row.color: Text {
+                            text: "✓";
+                            font-size: 16px;
+                            color: #ffffff;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        swatch-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.calendar-color(root.options-row.account-id, root.options-row.calendar-id, swatch.id);
+                                root.options-visible = false;
+                            }
+                        }
+                    }
+                }
+
+                if root.options-row.owned: Text {
+                    text: @tr("Name");
+                    font-size: 12px;
+                    font-weight: 500;
+                    color: Theme.text-dim;
+                }
+                if root.options-row.owned: HorizontalLayout {
+                    spacing: 8px;
+                    rename-field := Field {
+                        hint: @tr("Name");
+                        value: root.options-row.text;
+                        property <string> typed: root.options-row.text;
+                        edited(text) => {
+                            self.typed = text;
+                        }
+                        accepted(text) => {
+                            if (text != "" && text != root.options-row.text) {
+                                root.calendar-rename(root.options-row.account-id, root.options-row.calendar-id, text);
+                                root.options-visible = false;
+                            }
+                        }
+                    }
+                    TextButton {
+                        text: @tr("Rename");
+                        height: 36px;
+                        outlined: true;
+                        clicked => {
+                            if (rename-field.typed != "" && rename-field.typed != root.options-row.text) {
+                                root.calendar-rename(root.options-row.account-id, root.options-row.calendar-id, rename-field.typed);
+                                root.options-visible = false;
+                            }
+                        }
+                    }
+                }
+
+                if root.options-row.owned && !root.options-row.primary && root.options-confirm-delete: Text {
+                    text: @tr("Delete “{}” and all its events, for everyone who sees it? This cannot be undone.", root.options-row.text);
+                    font-size: 13px;
+                    color: Theme.danger;
+                    wrap: word-wrap;
+                    height: self.preferred-height;
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 4px;
+                    if root.options-row.owned && !root.options-row.primary && !root.options-confirm-delete: TextButton {
+                        text: @tr("Delete calendar");
+                        height: 32px;
+                        text-color: Theme.danger;
+                        clicked => {
+                            root.options-confirm-delete = true;
+                        }
+                    }
+                    if root.options-confirm-delete: TextButton {
+                        text: @tr("Delete");
+                        height: 32px;
+                        text-color: Theme.danger;
+                        clicked => {
+                            root.calendar-delete(root.options-row.account-id, root.options-row.calendar-id);
+                            root.options-visible = false;
+                        }
+                    }
+                    TextButton {
+                        text: root.options-confirm-delete ? @tr("Keep") : @tr("Close");
+                        height: 32px;
+                        clicked => {
+                            if (root.options-confirm-delete) {
+                                root.options-confirm-delete = false;
+                            } else {
+                                root.options-visible = false;
                             }
                         }
                     }

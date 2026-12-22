@@ -497,6 +497,66 @@ impl GoogleClient {
         Ok(())
     }
 
+    /// Makes a new calendar owned by the account; Google puts it on the account's list.
+    /// Returns its identifier.
+    pub async fn create_calendar(&self, name: &str, time_zone: &str) -> Result<String, ApiError> {
+        #[derive(Deserialize)]
+        struct Created {
+            id: String,
+        }
+        let body = serde_json::json!({ "summary": name, "timeZone": time_zone });
+        let created: Created = self
+            .send(Method::POST, &["calendars"], &[], Some(&body), None)
+            .await?
+            .json()
+            .await?;
+        Ok(created.id)
+    }
+
+    /// Gives a calendar the account owns a new name, for everyone who sees it.
+    pub async fn rename_calendar(&self, calendar_id: &str, name: &str) -> Result<(), ApiError> {
+        let body = serde_json::json!({ "summary": name });
+        self.send(
+            Method::PATCH,
+            &["calendars", calendar_id],
+            &[],
+            Some(&body),
+            None,
+        )
+        .await
+        .map_err(gone_if_missing)?;
+        Ok(())
+    }
+
+    /// Sets the colour the account sees a calendar in: one of Google's 24 calendar
+    /// colours, by its `colorId`.
+    pub async fn set_calendar_color(
+        &self,
+        calendar_id: &str,
+        color_id: u32,
+    ) -> Result<(), ApiError> {
+        let body = serde_json::json!({ "colorId": color_id.to_string() });
+        self.send(
+            Method::PATCH,
+            &["users", "me", "calendarList", calendar_id],
+            &[],
+            Some(&body),
+            None,
+        )
+        .await
+        .map_err(gone_if_missing)?;
+        Ok(())
+    }
+
+    /// Deletes a calendar the account owns, with all its events, for everyone. One that
+    /// is gone already is reported as [`ApiError::Gone`].
+    pub async fn delete_calendar(&self, calendar_id: &str) -> Result<(), ApiError> {
+        self.send(Method::DELETE, &["calendars", calendar_id], &[], None, None)
+            .await
+            .map_err(gone_if_missing)?;
+        Ok(())
+    }
+
     /// Takes a calendar off the account's list. The calendar itself is not touched.
     /// One that is not on the list is reported as [`ApiError::Gone`].
     pub async fn unsubscribe_calendar(&self, calendar_id: &str) -> Result<(), ApiError> {
@@ -1370,6 +1430,59 @@ mod tests {
         });
         assert!(!refused.is_transient());
         assert!(!ApiError::Auth(AuthError::Expired).is_transient());
+    }
+
+    #[tokio::test]
+    async fn creates_renames_colours_and_deletes_a_calendar() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/calendars"))
+            .and(body_json(
+                json!({"summary": "Trips", "timeZone": "Europe/Prague"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "c1@group"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/calendars/c1@group"))
+            .and(body_json(json!({"summary": "Travel"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/users/me/calendarList/c1@group"))
+            .and(body_json(json!({"colorId": "8"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/calendars/c1@group"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/calendars/gone@group"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let client = client(&server).await;
+        let id = client
+            .create_calendar("Trips", "Europe/Prague")
+            .await
+            .unwrap();
+        assert_eq!(id, "c1@group");
+        client.rename_calendar(&id, "Travel").await.unwrap();
+        client.set_calendar_color(&id, 8).await.unwrap();
+        client.delete_calendar(&id).await.unwrap();
+        assert!(matches!(
+            client.delete_calendar("gone@group").await,
+            Err(ApiError::Gone)
+        ));
     }
 
     #[test]

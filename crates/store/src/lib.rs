@@ -251,6 +251,16 @@ impl Store {
         Ok(())
     }
 
+    /// Makes the next sync fetch the account's whole calendar list. Google's list of
+    /// changes leaves out a calendar's new name (tried, December 2026).
+    pub fn forget_calendar_list_sync_token(&self, account: AccountId) -> Result<()> {
+        self.conn.execute(
+            "UPDATE accounts SET calendar_list_sync_token = NULL WHERE id = ?1",
+            [account],
+        )?;
+        Ok(())
+    }
+
     /// All calendars of all accounts, ordered by account, then primary first, then by name.
     pub fn calendars(&self) -> Result<Vec<StoredCalendar>> {
         let mut stmt = self.conn.prepare(
@@ -618,6 +628,15 @@ mod tests {
         let first = store.add_account("me@example.com").unwrap();
         assert_eq!(store.add_account("me@example.com").unwrap(), first);
         assert_eq!(store.accounts().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_forgotten_list_token_makes_the_next_sync_a_full_one() {
+        let (store, account) = store_with_calendar();
+        store.forget_calendar_list_sync_token(account).unwrap();
+        assert_eq!(store.calendar_list_sync_token(account).unwrap(), None);
+        // The calendars stay until the full list replaces them.
+        assert_eq!(store.calendars().unwrap().len(), 1);
     }
 
     #[test]

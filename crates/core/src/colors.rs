@@ -33,6 +33,46 @@ const CALENDAR_COLORS: [(&str, &str, &str); 24] = [
     ("#a47ae2", "#9e69af", "Amethyst"),
 ];
 
+/// The order of the web's colour menu, six to a row (read from it, December 2026).
+const MENU_ORDER: [&str; 24] = [
+    "Beetroot",
+    "Tangerine",
+    "Citron",
+    "Basil",
+    "Blueberry",
+    "Grape",
+    "Cherry blossom",
+    "Pumpkin",
+    "Avocado",
+    "Eucalyptus",
+    "Lavender",
+    "Cocoa",
+    "Tomato",
+    "Mango",
+    "Pistachio",
+    "Peacock",
+    "Wisteria",
+    "Graphite",
+    "Flamingo",
+    "Banana",
+    "Sage",
+    "Cobalt",
+    "Amethyst",
+    "Birch",
+];
+
+/// The 24 calendar colours as the web's menu offers them, in its order: `colorId`
+/// (1–24), the colour drawn, its name.
+pub fn calendar_palette() -> impl Iterator<Item = (u32, &'static str, &'static str)> {
+    MENU_ORDER.iter().filter_map(|wanted| {
+        CALENDAR_COLORS
+            .iter()
+            .zip(1..)
+            .find(|((_, _, name), _)| name == wanted)
+            .map(|((_, modern, name), id)| (id, *modern, *name))
+    })
+}
+
 /// The colour the web app draws a calendar in, given the API's `backgroundColor`. A
 /// colour of the user's own choosing (not one of the classic 24) is drawn as it is.
 pub fn modern_calendar_color(api_color: &str) -> &str {
@@ -57,6 +97,18 @@ mod tests {
     fn a_colour_of_the_users_own_is_kept() {
         assert_eq!(modern_calendar_color("#123456"), "#123456");
         assert_eq!(modern_calendar_color(""), "");
+    }
+
+    #[test]
+    fn the_palette_numbers_colours_as_the_api_does() {
+        let palette: Vec<_> = calendar_palette().collect();
+        assert_eq!(palette.len(), 24);
+        assert_eq!(palette[0], (21, "#ad1457", "Beetroot"));
+        assert_eq!(palette[3], (8, "#0b8043", "Basil"));
+        assert_eq!(palette[11], (1, "#795548", "Cocoa"));
+        let mut ids: Vec<u32> = palette.iter().map(|(id, _, _)| *id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (1..=24).collect::<Vec<_>>());
     }
 
     #[test]
