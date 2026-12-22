@@ -2589,6 +2589,13 @@ export component AppWindow inherits Window {
                                 root.schedule-end-reached();
                             }
                         }
+                        // A list shorter than the window cannot be scrolled to its end:
+                        // it asks for more by itself.
+                        changed viewport-height => {
+                            if (root.is-schedule && !root.searching && self.viewport-height < self.height + 400px) {
+                                root.schedule-end-reached();
+                            }
+                        }
 
                         agenda := VerticalLayout {
                             alignment: start;

@@ -4205,12 +4205,18 @@ pub fn run(hidden: bool) -> Result<()> {
         move || {
             // A bound, so that a stuck scroll cannot make the list grow for ever:
             // about two years.
-            if view.span.get() == Span::Schedule
-                && view.search.borrow().is_none()
-                && view.schedule_pages.get() < 24
-            {
+            if view.span.get() != Span::Schedule || view.search.borrow().is_some() {
+                return;
+            }
+            // Pages without events add no rows and give nothing more to scroll to:
+            // the next is taken at once, until something new is listed.
+            let before = view.schedule.row_count();
+            while view.schedule_pages.get() < 24 {
                 view.schedule_pages.set(view.schedule_pages.get() + 1);
                 view.refresh();
+                if view.schedule.row_count() > before {
+                    break;
+                }
             }
         }
     });
