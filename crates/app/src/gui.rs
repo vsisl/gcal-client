@@ -66,6 +66,9 @@ const SCHEDULE_DAYS: i64 = 30;
 /// How far back and ahead a search looks, in days: a series repeating for ever must
 /// not be expanded without end.
 const SEARCH_REACH: i64 = 2 * 365;
+/// At most this many results, those nearest to today: a word found in every
+/// occurrence of many series would otherwise make a list of tens of thousands.
+const SEARCH_RESULTS: usize = 1000;
 /// Hour at the top of the grid when the window opens, like the web interface.
 const FIRST_VISIBLE_HOUR: i32 = 7;
 const FALLBACK_COLOR: Color = Color::from_rgb_u8(0x03, 0x9b, 0xe5);
@@ -1648,6 +1651,9 @@ impl View {
         }));
         if let Some(words) = &search {
             instances.retain(|instance| search::matches(instance.event, words));
+            let now = Utc::now().timestamp();
+            instances.sort_by_key(|instance| (instance.start.timestamp() - now).abs());
+            instances.truncate(SEARCH_RESULTS);
         }
         let spans: Vec<_> = instances.iter().map(|i| (i.start, i.end)).collect();
         // Only one of the views is on screen; the models of the others are emptied.
@@ -1690,11 +1696,17 @@ impl View {
             event_color(instance.event, &calendars[instance.key].entry)
         };
 
-        let entries = if is_schedule {
+        let mut entries = if is_schedule {
             schedule(&spans, week_start, days, self.zone)
         } else {
             Vec::new()
         };
+        if search.is_some() {
+            // A result is listed once, on its first day: an event lasting years would
+            // otherwise fill the list with a line for each of its days.
+            let mut seen = std::collections::HashSet::new();
+            entries.retain(|entry| seen.insert(entry.index));
+        }
         // The web's red line for the present moment, as a row of its own (`None`).
         let mut listed: Vec<Option<&ScheduleEntry>> = entries.iter().map(Some).collect();
         if is_schedule
