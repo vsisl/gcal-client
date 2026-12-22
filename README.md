@@ -36,9 +36,9 @@ Homepage: <https://www.vaclavsisl.cz/projects/gcal-client>.
 | Google Meet links | ✅ |
 | Several notifications per event | ✅ |
 | Adding a colleague's or a public calendar to your list | ✅ |
-| Settings: theme, first day of the week, 12/24-hour clock, zoom | ✅ |
-| Works offline for viewing; syncs every five minutes | ✅ |
-| Notifications on the desktop, tray icon, running in the background | coming soon |
+| Settings: theme, first day of the week, 12/24-hour clock (taken from your Google settings at first), zoom | ✅ |
+| Works offline for viewing; syncs every five minutes and when the window comes to the front | ✅ |
+| Notifications on the desktop; tray icon, running in the background, starting at login | ✅ |
 | Picking dates and times from a small month and a list | coming soon |
 | Custom repeat rules | coming soon |
 | Search | coming soon |
