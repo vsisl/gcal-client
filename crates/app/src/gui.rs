@@ -33,6 +33,9 @@ slint::include_modules!();
 const SYNC_INTERVAL: StdDuration = StdDuration::from_secs(5 * 60);
 /// The setting that remembers which calendar the previous new event went to.
 /// How often to look for Google again while it cannot be reached.
+/// Bringing the window to the front fetches changes, but not more often than this:
+/// switching back and forth between windows is no reason to ask Google each time.
+const FOCUS_SYNC_GAP: StdDuration = StdDuration::from_secs(60);
 const OFFLINE_RETRY: StdDuration = StdDuration::from_secs(30);
 const NEW_EVENT_CALENDAR: &str = "new_event_calendar";
 /// Setting: light or dark, as the number the window uses (0 as the desktop, 1 light,
@@ -106,6 +109,12 @@ fn text_color_on(background: Color) -> Color {
     } else {
         rgb(0xffffff)
     }
+}
+
+/// Whether the window coming to the front should fetch changes: when nothing was
+/// fetched for that reason yet, or the last time is `FOCUS_SYNC_GAP` ago.
+fn focus_sync_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|last| now.saturating_duration_since(last) >= FOCUS_SYNC_GAP)
 }
 
 /// The computer's time zone, or UTC when it cannot be determined.
@@ -3649,13 +3658,31 @@ pub fn run() -> Result<()> {
         }
     });
 
+    // The web fetches changes when its tab comes back to the front; so does the window.
+    let no_sync = cfg!(feature = "ui-testing") && std::env::var_os("GCAL_UITEST_NO_SYNC").is_some();
+    {
+        use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+        let commands = commands.clone();
+        let mut last = None;
+        ui.window().on_winit_window_event(move |_, event| {
+            if matches!(event, WindowEvent::Focused(true)) && !no_sync {
+                let now = std::time::Instant::now();
+                if focus_sync_due(last, now) {
+                    last = Some(now);
+                    let _ = commands.send(Command::SyncAll);
+                }
+            }
+            EventResult::Propagate
+        });
+    }
+
     view.reload();
     ui.invoke_scroll_to_hour(FIRST_VISIBLE_HOUR);
     // Show what is cached at once, and fetch changes in the background. A test build
     // can be told not to (GCAL_UITEST_NO_SYNC), for screenshots of made-up data
     // (tools/demo), whose accounts are signed in nowhere: the window then opens without
     // a complaint about that.
-    if !(cfg!(feature = "ui-testing") && std::env::var_os("GCAL_UITEST_NO_SYNC").is_some()) {
+    if !no_sync {
         let _ = commands.send(Command::SyncAll);
     }
 
@@ -3832,6 +3859,17 @@ mod tests {
             (date("2028-01-01"), 366)
         );
         assert_eq!(Span::Year.title(date("2026-11-18")), "2026");
+    }
+
+    #[test]
+    fn focus_fetches_changes_at_most_once_a_minute() {
+        let start = std::time::Instant::now();
+        assert!(focus_sync_due(None, start));
+        assert!(!focus_sync_due(
+            Some(start),
+            start + StdDuration::from_secs(59)
+        ));
+        assert!(focus_sync_due(Some(start), start + FOCUS_SYNC_GAP));
     }
 
     #[test]
