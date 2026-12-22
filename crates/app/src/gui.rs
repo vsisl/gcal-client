@@ -1472,14 +1472,19 @@ fn event_resource(title: &str, start: EventTime, end: EventTime, zone: Tz) -> se
 #[derive(Debug, Clone, PartialEq)]
 struct Upcoming {
     at: DateTime<Utc>,
+    /// Which notification of which occurrence of which event it is, to show it once.
+    key: String,
     title: String,
     body: String,
 }
 
 #[derive(Default)]
 struct Reminders {
-    /// Everything up to this moment was shown (or had passed before the app started).
-    checked: DateTime<Utc>,
+    /// When the app started: what fell before is not shown.
+    started: DateTime<Utc>,
+    /// The notifications shown, by `Upcoming::key`, with their time (to forget them a
+    /// day later). One that a late sync brings is still shown if it is current.
+    shown: HashMap<String, DateTime<Utc>>,
     /// When `upcoming` was last worked out: it is done again when the cache changes and
     /// every hour, for events coming into its reach.
     built: Option<DateTime<Utc>>,
@@ -1491,15 +1496,34 @@ struct Reminders {
 /// hours, those that fell meanwhile are not all shown at once.
 const REMINDER_LATENESS: i64 = 15;
 
+/// Whether a notification at `at` is still to be shown at `now`.
+fn reminder_wanted(
+    reminders: &Reminders,
+    key: &str,
+    at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> bool {
+    at > reminders.started
+        && now - at <= Duration::minutes(REMINDER_LATENESS)
+        && !reminders.shown.contains_key(key)
+}
+
 /// Takes the notifications due by `now` off `upcoming`, oldest first, leaving out those
-/// more than `REMINDER_LATENESS` minutes late.
+/// more than `REMINDER_LATENESS` minutes late or shown already, and remembers them.
 fn take_due(reminders: &mut Reminders, now: DateTime<Utc>) -> Vec<Upcoming> {
     let split = reminders.upcoming.partition_point(|u| u.at <= now);
     let due: Vec<Upcoming> = reminders.upcoming.drain(..split).collect();
-    reminders.checked = reminders.checked.max(now);
-    due.into_iter()
-        .filter(|u| now - u.at <= Duration::minutes(REMINDER_LATENESS))
-        .collect()
+    let due: Vec<Upcoming> = due
+        .into_iter()
+        .filter(|u| reminder_wanted(reminders, &u.key, u.at, now))
+        .collect();
+    for reminder in &due {
+        reminders.shown.insert(reminder.key.clone(), reminder.at);
+    }
+    reminders
+        .shown
+        .retain(|_, at| now - *at < Duration::days(1));
+    due
 }
 
 struct View {
@@ -2393,15 +2417,23 @@ impl View {
             single_instance(calendar, &e.event, from, to)
         }));
         let mut reminders = self.reminders.borrow_mut();
-        let checked = reminders.checked;
         let mut upcoming = Vec::new();
         for instance in &instances {
-            let defaults = &calendars[instance.key].entry.default_reminders;
-            let minutes = popup_minutes(instance.event, defaults);
+            let calendar = &calendars[instance.key];
+            let minutes = popup_minutes(instance.event, &calendar.entry.default_reminders);
             for at in fire_times(instance.start, &minutes, self.zone) {
-                if at > checked {
+                let key = format!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    calendar.account_id,
+                    calendar.entry.id,
+                    instance.event.id,
+                    instance.start.timestamp(),
+                    at.timestamp()
+                );
+                if reminder_wanted(&reminders, &key, at, now) {
                     upcoming.push(Upcoming {
                         at,
+                        key,
                         title: instance
                             .event
                             .summary
@@ -3738,7 +3770,7 @@ pub fn run(hidden: bool) -> Result<()> {
         picker_days: Rc::default(),
         reminders: RefCell::new(Reminders {
             // Nothing that fell before the app started is shown.
-            checked: Utc::now(),
+            started: Utc::now(),
             ..Reminders::default()
         }),
         drawn_today: Cell::new(None),
@@ -4673,33 +4705,45 @@ mod tests {
     }
 
     #[test]
-    fn due_notifications_are_taken_once_and_late_ones_dropped() {
+    fn due_notifications_are_shown_once_and_late_ones_dropped() {
         let at = |text: &str| text.parse::<DateTime<Utc>>().unwrap();
         let upcoming = |time: &str, title: &str| Upcoming {
             at: at(time),
+            key: title.into(),
             title: title.into(),
             body: String::new(),
         };
         let mut reminders = Reminders {
-            checked: at("2026-12-22T07:00:00Z"),
-            built: None,
+            started: at("2026-12-22T07:00:00Z"),
             upcoming: vec![
+                upcoming("2026-12-22T06:59:00Z", "before the start"),
                 upcoming("2026-12-22T07:30:00Z", "long ago"),
                 upcoming("2026-12-22T08:50:00Z", "just now"),
                 upcoming("2026-12-22T09:00:00Z", "to come"),
             ],
+            ..Reminders::default()
         };
-        let due = take_due(&mut reminders, at("2026-12-22T08:55:00Z"));
+        let titles = |due: Vec<Upcoming>| due.into_iter().map(|u| u.title).collect::<Vec<_>>();
         assert_eq!(
-            due.iter().map(|u| u.title.as_str()).collect::<Vec<_>>(),
+            titles(take_due(&mut reminders, at("2026-12-22T08:55:00Z"))),
             ["just now"]
         );
         assert_eq!(reminders.upcoming.len(), 1);
-        assert_eq!(reminders.checked, at("2026-12-22T08:55:00Z"));
-        assert!(take_due(&mut reminders, at("2026-12-22T08:56:00Z")).is_empty());
+        // Worked out again (a sync), the one shown is not shown twice...
+        reminders
+            .upcoming
+            .insert(0, upcoming("2026-12-22T08:50:00Z", "just now"));
+        // ...but one a late sync brought, still current, is.
+        reminders
+            .upcoming
+            .insert(1, upcoming("2026-12-22T08:52:00Z", "late sync"));
         assert_eq!(
-            take_due(&mut reminders, at("2026-12-22T09:00:00Z")).len(),
-            1
+            titles(take_due(&mut reminders, at("2026-12-22T08:56:00Z"))),
+            ["late sync"]
+        );
+        assert_eq!(
+            titles(take_due(&mut reminders, at("2026-12-22T09:00:00Z"))),
+            ["to come"]
         );
     }
 
