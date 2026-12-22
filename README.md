@@ -68,8 +68,8 @@ Homepage: <https://www.vaclavsisl.cz/projects/gcal-client>.
    itself), or make it executable and start it (with the name of the file you downloaded):
 
    ```sh
-   chmod +x gcal-client-0.1.0-x86_64.AppImage
-   ./gcal-client-0.1.0-x86_64.AppImage
+   chmod +x gcal-client-0.2.0-x86_64.AppImage
+   ./gcal-client-0.2.0-x86_64.AppImage
    ```
 
 It needs a 64-bit Linux desktop (Wayland or X11) with a keyring such as GNOME Keyring or
