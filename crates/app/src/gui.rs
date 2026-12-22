@@ -754,16 +754,35 @@ fn file_stem(name: &str) -> String {
     }
 }
 
-/// `folder/stem.extension`, or with " (2)", " (3)"... if that file is there already:
-/// nothing the user has is overwritten.
-fn free_path(folder: &Path, stem: &str, extension: &str) -> PathBuf {
-    let mut path = folder.join(format!("{stem}.{extension}"));
-    let mut number = 2;
-    while path.exists() {
-        path = folder.join(format!("{stem} ({number}).{extension}"));
-        number += 1;
+/// Creates `folder/stem.extension`, or with " (2)", " (3)"... if that name is taken,
+/// and writes `content` into it. The file is made new, so nothing the user has is
+/// overwritten and no link is followed, even one made meanwhile; only its owner may
+/// read it, as it holds calendars.
+fn write_new_file(folder: &Path, stem: &str, extension: &str, content: &str) -> Result<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    for number in 1..1000 {
+        let name = if number == 1 {
+            format!("{stem}.{extension}")
+        } else {
+            format!("{stem} ({number}).{extension}")
+        };
+        let path = folder.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                file.write_all(content.as_bytes())?;
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
     }
-    path
+    anyhow::bail!("every name for the file is taken in {}", folder.display())
 }
 
 /// The hours beside the day columns in a second zone: what the clock there says at
@@ -2314,9 +2333,7 @@ impl View {
             let folder = dirs::download_dir()
                 .or_else(dirs::home_dir)
                 .ok_or_else(|| anyhow::anyhow!("there is no Downloads folder"))?;
-            let path = free_path(&folder, &file_stem(&name), "ics");
-            std::fs::write(&path, text)?;
-            Ok(path)
+            write_new_file(&folder, &file_stem(&name), "ics", &text)
         })();
         match saved {
             Ok(path) => {
@@ -4704,12 +4721,18 @@ mod tests {
         assert_eq!(file_stem("..."), "calendar");
         assert_eq!(file_stem(&"x".repeat(200)).len(), 60);
         let folder = tempfile::tempdir().unwrap();
-        let first = free_path(folder.path(), "Team", "ics");
-        std::fs::write(&first, "").unwrap();
-        assert_eq!(
-            free_path(folder.path(), "Team", "ics"),
-            folder.path().join("Team (2).ics")
-        );
+        let first = write_new_file(folder.path(), "Team", "ics", "one").unwrap();
+        assert_eq!(first, folder.path().join("Team.ics"));
+        // A name taken, or a link pointing nowhere, is not written through.
+        let link = folder.path().join("Team (2).ics");
+        std::os::unix::fs::symlink(folder.path().join("nowhere"), link).unwrap();
+        let third = write_new_file(folder.path(), "Team", "ics", "three").unwrap();
+        assert_eq!(third, folder.path().join("Team (3).ics"));
+        assert!(!folder.path().join("nowhere").exists());
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "one");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&third).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]
