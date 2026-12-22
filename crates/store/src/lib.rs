@@ -311,6 +311,16 @@ impl Store {
             .optional()?)
     }
 
+    /// Sets `key` unless it has a value already, in one step: a value written at the
+    /// same time from elsewhere (the window) is kept.
+    pub fn set_setting_if_absent(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO NOTHING",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2)
@@ -672,6 +682,16 @@ mod tests {
             .collect();
         ids.sort();
         assert_eq!(ids, ["a", "b"]);
+    }
+
+    #[test]
+    fn a_setting_given_already_is_kept() {
+        let store = Store::open_in_memory().unwrap();
+        store.set_setting("week_start", "0").unwrap();
+        store.set_setting_if_absent("week_start", "6").unwrap();
+        store.set_setting_if_absent("twelve_hour", "1").unwrap();
+        assert_eq!(store.setting("week_start").unwrap().as_deref(), Some("0"));
+        assert_eq!(store.setting("twelve_hour").unwrap().as_deref(), Some("1"));
     }
 
     #[test]

@@ -677,27 +677,51 @@ fn hour_label(hour: u32, twelve_hour: bool) -> String {
     format!("{hour} {half}")
 }
 
+/// The most occurrences a search works out in all, so that series from strangers
+/// repeating every minute cannot make it run for long.
+const SEARCH_EXPANSION: usize = 50_000;
+
 /// The occurrences of every series between two instants, for a search over years. A
 /// series gives at most a few thousand occurrences per expansion, so over four years a
 /// dense one would run out long before today; in windows of two months each has its
-/// own allowance. An occurrence across a window's edge comes from both, taken once.
+/// own allowance. The windows are taken outward from `around` (today's first, then
+/// one earlier and one later in turn) until `SEARCH_EXPANSION` occurrences are in
+/// hand, so the bound holds whatever the series and what is near today comes first.
+/// An occurrence across a window's edge comes from both, taken once.
 fn expand_in_windows<'a>(
     series: &'a Series<usize, Event>,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
+    around: DateTime<Utc>,
     keep: impl Fn(&usize) -> bool + Copy,
 ) -> Vec<gcal_core::recurrence::Instance<'a, usize>> {
+    let width = Duration::days(60);
+    let around = around.clamp(from, to);
+    let mut windows = Vec::new();
+    let (mut earlier, mut later) = (around, around);
+    while earlier > from || later < to {
+        if later < to {
+            let next = (later + width).min(to);
+            windows.push((later, next));
+            later = next;
+        }
+        if earlier > from {
+            let previous = (earlier - width).max(from);
+            windows.push((previous, earlier));
+            earlier = previous;
+        }
+    }
     let mut all = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let mut window = from;
-    while window < to {
-        let next = (window + Duration::days(60)).min(to);
-        for instance in series.expand(window, next, keep) {
+    for (start, end) in windows {
+        if all.len() >= SEARCH_EXPANSION {
+            break;
+        }
+        for instance in series.expand(start, end, keep) {
             if seen.insert((instance.key, instance.event.id.clone(), instance.start)) {
                 all.push(instance);
             }
         }
-        window = next;
     }
     all
 }
@@ -1570,6 +1594,9 @@ struct View {
     picker_month: Cell<NaiveDate>,
     picker_times: RefCell<Vec<String>>,
     picker_days: Rc<VecModel<MiniDay>>,
+    /// The date of each of `picker_days`, as drawn: what a click picks, whatever
+    /// changed in the settings since.
+    picker_dates: RefCell<Vec<NaiveDate>>,
     /// The first row of the schedule's list on or after today.
     schedule_today_row: Cell<i32>,
     /// The notifications to show while the app runs (see `rebuild_reminders`).
@@ -1656,22 +1683,7 @@ impl View {
             custom_days,
             second_zone,
         } = prefs();
-        let today = self.today();
-        let (second_hours, second_name) = match second_zone {
-            Some(second) => (
-                second_hour_labels(today, self.zone, second, twelve_hour),
-                zone_abbreviation(today, second),
-            ),
-            None => (Vec::new(), String::new()),
-        };
-        ui.set_second_hour_labels(ModelRc::from(Rc::new(VecModel::from(
-            second_hours
-                .into_iter()
-                .map(SharedString::from)
-                .collect::<Vec<_>>(),
-        ))));
-        ui.set_second_zone_label(second_name.into());
-        ui.set_zone_label(zone_abbreviation(today, self.zone).into());
+        self.update_second_zone(&ui, self.range().0);
         ui.set_second_zone_text(
             second_zone
                 .map(|z| z.name().to_owned())
@@ -1781,6 +1793,7 @@ impl View {
             self.update_year(ui, today);
         } else if !is_schedule {
             ui.set_day_count(days as i32);
+            self.update_second_zone(ui, week_start);
             patch(
                 &self.days,
                 (0..days)
@@ -1849,7 +1862,7 @@ impl View {
         let index = loaded.calendar_index();
         let shown = |calendar: &usize| calendars[*calendar].shown;
         let mut instances = if search.is_some() {
-            expand_in_windows(&loaded.series, from, to, shown)
+            expand_in_windows(&loaded.series, from, to, Utc::now(), shown)
         } else {
             loaded.series.expand(from, to, shown)
         };
@@ -2251,6 +2264,29 @@ impl View {
         }
     }
 
+    /// The secondary zone's hours and both zones' short names, as on `day`: the first
+    /// day shown, since the zones' difference changes with their clock changes.
+    fn update_second_zone(&self, ui: &AppWindow, day: NaiveDate) {
+        let Prefs {
+            twelve_hour,
+            second_zone,
+            ..
+        } = prefs();
+        let (hours, name) = match second_zone {
+            Some(second) => (
+                second_hour_labels(day, self.zone, second, twelve_hour),
+                zone_abbreviation(day, second),
+            ),
+            None => (Vec::new(), String::new()),
+        };
+        let hours: Vec<SharedString> = hours.into_iter().map(SharedString::from).collect();
+        if ui.get_second_hour_labels().iter().ne(hours.iter().cloned()) {
+            ui.set_second_hour_labels(ModelRc::from(Rc::new(VecModel::from(hours))));
+        }
+        ui.set_second_zone_label(name.into());
+        ui.set_zone_label(zone_abbreviation(day, self.zone).into());
+    }
+
     /// Opens the editor's small month (field 1: start date, 2: end date) or its list of
     /// times (3: start, 4: end), from what the field holds.
     fn open_picker(&self, field: i32) {
@@ -2264,8 +2300,8 @@ impl View {
                 } else {
                     &form.end_date
                 };
-                self.picker_month
-                    .set(date_of(text).unwrap_or_else(|| self.today()));
+                let day = date_of(text).unwrap_or_else(|| self.today());
+                self.picker_month.set(shown_dates(day));
                 self.update_picker(&ui);
             }
             3 | 4 => {
@@ -2308,20 +2344,22 @@ impl View {
         let (first, _) = Span::Month.range(month);
         let today = self.today();
         ui.set_picker_title(month.format("%B %Y").to_string().into());
+        let dates: Vec<NaiveDate> = (0..MINI_MONTH_DAYS)
+            .map(|offset| first + Duration::days(offset))
+            .collect();
         patch(
             &self.picker_days,
-            (0..MINI_MONTH_DAYS)
-                .map(|offset| {
-                    let day = first + Duration::days(offset);
-                    MiniDay {
-                        label: day.day().to_string().into(),
-                        today: day == today,
-                        dim: day.month() != month.month(),
-                        shown: false,
-                    }
+            dates
+                .iter()
+                .map(|&day| MiniDay {
+                    label: day.day().to_string().into(),
+                    today: day == today,
+                    dim: day.month() != month.month(),
+                    shown: false,
                 })
                 .collect(),
         );
+        self.picker_dates.replace(dates);
     }
 
     /// A day or time was chosen in the editor's picker: it goes into the field, and a
@@ -2331,13 +2369,10 @@ impl View {
         let field = ui.get_picker();
         let mut form = ui.get_editor();
         let text: SharedString = match field {
-            1 | 2 => {
-                let (first, _) = Span::Month.range(self.picker_month.get());
-                (first + Duration::days(i64::from(index)))
-                    .format("%Y-%m-%d")
-                    .to_string()
-                    .into()
-            }
+            1 | 2 => match self.picker_dates.borrow().get(index.max(0) as usize) {
+                Some(day) => day.format("%Y-%m-%d").to_string().into(),
+                None => return,
+            },
             _ => match self.picker_times.borrow().get(index.max(0) as usize) {
                 Some(value) => value.into(),
                 None => return,
@@ -3794,6 +3829,7 @@ pub fn run(hidden: bool) -> Result<()> {
         picker_month: Cell::new(Utc::now().with_timezone(&zone).date_naive()),
         picker_times: RefCell::default(),
         picker_days: Rc::default(),
+        picker_dates: RefCell::default(),
         reminders: RefCell::new(Reminders {
             // Nothing that fell before the app started is shown.
             started: Utc::now(),
@@ -4048,12 +4084,12 @@ pub fn run(hidden: bool) -> Result<()> {
         let view = view.clone();
         move |direction| {
             let month = view.picker_month.get();
-            let month = if direction < 0 {
-                month - Months::new(1)
+            let moved = if direction < 0 {
+                month.checked_sub_months(Months::new(1))
             } else {
-                month + Months::new(1)
+                month.checked_add_months(Months::new(1))
             };
-            view.picker_month.set(month);
+            view.picker_month.set(shown_dates(moved.unwrap_or(month)));
             if let Some(ui) = view.ui.upgrade() {
                 view.update_picker(&ui);
             }
@@ -4751,8 +4787,11 @@ mod tests {
             &series,
             at("2024-12-22T00:00:00Z"),
             at("2028-12-22T00:00:00Z"),
+            at("2026-12-22T09:30:00Z"),
             |_| true,
         );
+        // Bounded in all, near today first.
+        assert!(found.len() <= SEARCH_EXPANSION + 5000);
         let today = EventTime::Timed(at("2026-12-22T09:00:00Z"));
         assert!(found.iter().any(|i| i.start == today));
         // Each occurrence once, also at the windows' edges.
@@ -4858,6 +4897,14 @@ mod tests {
         let india = second_hour_labels(day, prague, chrono_tz::Asia::Kolkata, true);
         assert_eq!(india[9], "1:30pm");
         assert_eq!(zone_abbreviation(day, chrono_tz::America::New_York), "EST");
+        // In March New York has changed its clock and Prague not yet: 9:00 is 4:00.
+        let march = second_hour_labels(
+            date("2027-03-22"),
+            prague,
+            chrono_tz::America::New_York,
+            false,
+        );
+        assert_eq!(march[9], "4:00");
     }
 
     #[test]

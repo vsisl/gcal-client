@@ -1689,10 +1689,8 @@ fn seed_settings_from(store: &Store, google: UserSettings) -> Result<()> {
         (TWELVE_HOUR, google.twelve_hour.map(u32::from)),
     ];
     for (key, value) in pairs {
-        if let Some(value) = value
-            && store.setting(key)?.is_none()
-        {
-            store.set_setting(key, &value.to_string())?;
+        if let Some(value) = value {
+            store.set_setting_if_absent(key, &value.to_string())?;
         }
     }
     store.set_setting(SETTINGS_SEEDED, "1")?;
