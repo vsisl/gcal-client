@@ -4223,7 +4223,12 @@ pub fn run(hidden: bool) -> Result<()> {
     ))));
     let manage = {
         let commands = commands.clone();
+        let ui = ui.as_weak();
         move |account: i32, change: CalendarChange| {
+            // Offline the app is view-only: nothing is kept to be sent later.
+            if ui.upgrade().is_none_or(|ui| ui.get_offline()) {
+                return;
+            }
             let _ = commands.send(Command::ManageCalendar {
                 account: AccountId::from(account),
                 change,

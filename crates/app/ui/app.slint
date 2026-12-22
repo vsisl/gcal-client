@@ -4383,13 +4383,13 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                Text {
+                if !root.offline: Text {
                     text: @tr("Or a new calendar of your own:");
                     font-size: 13px;
                     color: Theme.text-dim;
                 }
 
-                HorizontalLayout {
+                if !root.offline: HorizontalLayout {
                     spacing: 8px;
                     create-field := Field {
                         hint: @tr("Name of the new calendar");
@@ -4499,8 +4499,9 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // The 24 colours, six to a row as on the web.
-                Rectangle {
+                // The 24 colours, six to a row as on the web. Changes need Google:
+                // offline the card only shows and exports.
+                if !root.offline: Rectangle {
                     height: 4 * 36px;
                     for swatch[i] in root.calendar-palette: Rectangle {
                         x: Math.mod(i, 6) * 40px + 4px;
@@ -4534,13 +4535,13 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                if root.options-row.owned: Text {
+                if root.options-row.owned && !root.offline: Text {
                     text: @tr("Name");
                     font-size: 12px;
                     font-weight: 500;
                     color: Theme.text-dim;
                 }
-                if root.options-row.owned: HorizontalLayout {
+                if root.options-row.owned && !root.offline: HorizontalLayout {
                     spacing: 8px;
                     rename-field := Field {
                         hint: @tr("Name");
@@ -4580,7 +4581,7 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     alignment: end;
                     spacing: 4px;
-                    if root.options-row.owned && !root.options-row.primary && !root.options-confirm-delete: TextButton {
+                    if root.options-row.owned && !root.options-row.primary && !root.options-confirm-delete && !root.offline: TextButton {
                         text: @tr("Delete calendar");
                         height: 32px;
                         text-color: Theme.danger;
@@ -4588,7 +4589,7 @@ export component AppWindow inherits Window {
                             root.options-confirm-delete = true;
                         }
                     }
-                    if root.options-confirm-delete: TextButton {
+                    if root.options-confirm-delete && !root.offline: TextButton {
                         text: @tr("Delete");
                         height: 32px;
                         text-color: Theme.danger;
