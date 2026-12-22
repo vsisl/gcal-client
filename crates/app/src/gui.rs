@@ -699,6 +699,39 @@ fn reminder_body(start: EventTime, end: EventTime, event: &Event, zone: Tz) -> S
     }
 }
 
+/// The times the editor's list offers, every quarter of an hour: (what goes into the
+/// field, what the list says). For an end on the start's day (`after` the start's hour
+/// and minute) the list starts a quarter after the start and says how long the event
+/// would be, as the web's does.
+fn time_choices(after: Option<(u32, u32)>, twelve_hour: bool) -> Vec<(String, String)> {
+    let from = after.map_or(0, |(hour, minute)| hour * 60 + minute + 15);
+    (from..24 * 60)
+        .step_by(15)
+        .map(|minutes| {
+            let (hour, minute) = (minutes / 60, minutes % 60);
+            let value = format!("{hour}:{minute:02}");
+            let shown = clock_text(hour, minute, twelve_hour);
+            let label = match after {
+                Some((h, m)) => {
+                    let length = minutes - (h * 60 + m);
+                    let length = if length < 60 {
+                        format!("{length} mins")
+                    } else if length == 60 {
+                        "1 hr".to_owned()
+                    } else if length % 60 == 0 {
+                        format!("{} hrs", length / 60)
+                    } else {
+                        format!("{} hrs", f64::from(length) / 60.0)
+                    };
+                    format!("{shown} ({length})")
+                }
+                None => shown,
+            };
+            (value, label)
+        })
+        .collect()
+}
+
 /// A file name from a calendar's name, which may come from anyone: no folders, no
 /// hidden file, nothing a desktop treats specially, and not too long.
 fn file_stem(name: &str) -> String {
@@ -1464,6 +1497,11 @@ struct View {
     span: Cell<Span>,
     /// The words searched for, while search results are shown instead of the view.
     search: RefCell<Option<Vec<String>>>,
+    /// The editor's small month: a day of the month it shows. And the times its list
+    /// offers, as they go into the field.
+    picker_month: Cell<NaiveDate>,
+    picker_times: RefCell<Vec<String>>,
+    picker_days: Rc<VecModel<MiniDay>>,
     /// The first row of the schedule's list on or after today.
     schedule_today_row: Cell<i32>,
     /// The notifications to show while the app runs (see `rebuild_reminders`).
@@ -2144,6 +2182,115 @@ impl View {
         }
     }
 
+    /// Opens the editor's small month (field 1: start date, 2: end date) or its list of
+    /// times (3: start, 4: end), from what the field holds.
+    fn open_picker(&self, field: i32) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let form = ui.get_editor();
+        let date_of = |text: &str| NaiveDate::parse_from_str(text.trim(), "%Y-%m-%d").ok();
+        match field {
+            1 | 2 => {
+                let text = if field == 1 {
+                    &form.start_date
+                } else {
+                    &form.end_date
+                };
+                self.picker_month
+                    .set(date_of(text).unwrap_or_else(|| self.today()));
+                self.update_picker(&ui);
+            }
+            3 | 4 => {
+                let time_of = |text: &str| {
+                    chrono::NaiveTime::parse_from_str(text.trim(), "%H:%M")
+                        .ok()
+                        .map(|t| (t.hour(), t.minute()))
+                };
+                // An end on the start's day lists the times after the start.
+                let after = (field == 4 && date_of(&form.start_date) == date_of(&form.end_date))
+                    .then(|| time_of(&form.start_time))
+                    .flatten();
+                let choices = time_choices(after, prefs().twelve_hour);
+                let labels: Vec<SharedString> =
+                    choices.iter().map(|(_, label)| label.into()).collect();
+                self.picker_times
+                    .replace(choices.into_iter().map(|(value, _)| value).collect());
+                ui.set_picker_times(ModelRc::from(Rc::new(VecModel::from(labels))));
+                // Scrolled so that the time in the field is in sight.
+                let current = if field == 3 {
+                    &form.start_time
+                } else {
+                    &form.end_time
+                };
+                let at = self
+                    .picker_times
+                    .borrow()
+                    .iter()
+                    .position(|value| value == current.trim())
+                    .unwrap_or(0);
+                ui.set_picker_time_row(at as i32);
+            }
+            _ => return,
+        }
+        ui.set_picker(field);
+    }
+
+    fn update_picker(&self, ui: &AppWindow) {
+        let month = self.picker_month.get();
+        let (first, _) = Span::Month.range(month);
+        let today = self.today();
+        ui.set_picker_title(month.format("%B %Y").to_string().into());
+        patch(
+            &self.picker_days,
+            (0..MINI_MONTH_DAYS)
+                .map(|offset| {
+                    let day = first + Duration::days(offset);
+                    MiniDay {
+                        label: day.day().to_string().into(),
+                        today: day == today,
+                        dim: day.month() != month.month(),
+                        shown: false,
+                    }
+                })
+                .collect(),
+        );
+    }
+
+    /// A day or time was chosen in the editor's picker: it goes into the field, and a
+    /// new start moves the end along, as typing does.
+    fn picked(&self, index: i32) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let field = ui.get_picker();
+        let mut form = ui.get_editor();
+        let text: SharedString = match field {
+            1 | 2 => {
+                let (first, _) = Span::Month.range(self.picker_month.get());
+                (first + Duration::days(i64::from(index)))
+                    .format("%Y-%m-%d")
+                    .to_string()
+                    .into()
+            }
+            _ => match self.picker_times.borrow().get(index.max(0) as usize) {
+                Some(value) => value.into(),
+                None => return,
+            },
+        };
+        match field {
+            1 => form = self.start_edited(form.clone(), &text, &form.start_time.clone()),
+            3 => form = self.start_edited(form.clone(), &form.start_date.clone(), &text),
+            2 => {
+                form.end_date = text;
+                self.length_edited(&form);
+            }
+            4 => {
+                form.end_time = text;
+                self.length_edited(&form);
+            }
+            _ => return,
+        }
+        ui.set_editor(form);
+        ui.set_picker(0);
+    }
+
     /// Writes one calendar as an iCalendar file into the Downloads folder and says
     /// where it went.
     fn export_calendar(&self, account: AccountId, calendar_id: &str) {
@@ -2738,6 +2885,7 @@ impl View {
         target: Option<Target>,
         calendar_color: Color,
     ) {
+        ui.set_picker(0);
         let colors: Vec<Color> = std::iter::once(calendar_color)
             .chain(EVENT_COLORS.iter().map(|(_, value)| rgb(*value)))
             .collect();
@@ -3559,6 +3707,9 @@ pub fn run(hidden: bool) -> Result<()> {
         schedule_pages: Cell::new(0),
         search: RefCell::default(),
         schedule_today_row: Cell::new(0),
+        picker_month: Cell::new(Utc::now().with_timezone(&zone).date_naive()),
+        picker_times: RefCell::default(),
+        picker_days: Rc::default(),
         reminders: RefCell::new(Reminders {
             // Nothing that fell before the app started is shown.
             checked: Utc::now(),
@@ -3803,6 +3954,30 @@ pub fn run(hidden: bool) -> Result<()> {
                 ui.set_editor_usual_notices(true);
             }
         }
+    });
+    ui.set_picker_days(ModelRc::from(view.picker_days.clone()));
+    ui.on_picker_open({
+        let view = view.clone();
+        move |field| view.open_picker(field)
+    });
+    ui.on_picker_page({
+        let view = view.clone();
+        move |direction| {
+            let month = view.picker_month.get();
+            let month = if direction < 0 {
+                month - Months::new(1)
+            } else {
+                month + Months::new(1)
+            };
+            view.picker_month.set(month);
+            if let Some(ui) = view.ui.upgrade() {
+                view.update_picker(&ui);
+            }
+        }
+    });
+    ui.on_picker_choose({
+        let view = view.clone();
+        move |index| view.picked(index)
     });
     ui.on_editor_start_edited({
         let view = view.clone();
@@ -4495,6 +4670,25 @@ mod tests {
             take_due(&mut reminders, at("2026-12-22T09:00:00Z")).len(),
             1
         );
+    }
+
+    #[test]
+    fn the_time_list_counts_quarters_and_for_an_end_the_length() {
+        let starts = time_choices(None, false);
+        assert_eq!(starts.len(), 96);
+        assert_eq!(starts[0], ("0:00".to_owned(), "0:00".to_owned()));
+        assert_eq!(starts[38], ("9:30".to_owned(), "9:30".to_owned()));
+        let ends = time_choices(Some((9, 30)), true);
+        assert_eq!(ends[0], ("9:45".to_owned(), "9:45am (15 mins)".to_owned()));
+        assert_eq!(
+            ends[2],
+            ("10:15".to_owned(), "10:15am (45 mins)".to_owned())
+        );
+        assert_eq!(ends[3].1, "10:30am (1 hr)");
+        assert_eq!(ends[4].1, "10:45am (1.25 hrs)");
+        assert_eq!(ends[5].1, "11am (1.5 hrs)");
+        assert_eq!(ends[7].1, "11:30am (2 hrs)");
+        assert_eq!(ends.last().unwrap().0, "23:45");
     }
 
     #[test]
