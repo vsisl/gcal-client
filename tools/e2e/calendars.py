@@ -43,6 +43,7 @@ if named(NAME) or named(NEW_NAME):
              "nothing was done. Delete it by hand if an earlier run left it.")
 
 ok = True
+made = None  # The id Google gave the calendar this run created: only that one is deleted.
 try:
     click("Button", f"Add a calendar to {email}")
     click("TextInput", "Name of the new calendar")
@@ -51,7 +52,10 @@ try:
     ok &= wait("created: the calendar is in the cache", lambda: len(named(NAME)) == 1, 60)
     ok &= wait("and in the sidebar", lambda: len(by_label("Checkbox", NAME)) == 1)
     created = named(NAME)
-    ok &= bool(created) and created[0].get("accessRole") == "owner"
+    if len(created) != 1:
+        sys.exit(f"not exactly one calendar called {NAME!r} after creating it; nothing deleted")
+    made = created[0]["id"]
+    ok &= created[0].get("accessRole") == "owner"
     shot("calendar-created")
 
     click("Button", f"Options for {NAME}")
@@ -69,9 +73,11 @@ try:
     ok &= wait("and in the sidebar", lambda: len(by_label("Checkbox", NEW_NAME)) == 1)
     shot("calendar-renamed")
 finally:
-    # Whatever happened above, the calendar goes again.
+    # Whatever happened above, the calendar this run created goes again, and nothing
+    # else: it is deleted only if it is the one calendar of its name in the list.
     for name in (NEW_NAME, NAME):
-        if named(name):
+        found = named(name)
+        if made and len(found) == 1 and found[0]["id"] == made:
             click("Button", f"Options for {name}")
             click("Button", "Delete calendar")
             shot("calendar-delete-asked")
