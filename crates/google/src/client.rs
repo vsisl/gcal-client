@@ -528,6 +528,26 @@ impl GoogleClient {
         Ok(())
     }
 
+    /// Gives a calendar a name of the account's own, which only it sees (the calendar
+    /// list's `summaryOverride`).
+    pub async fn set_calendar_own_name(
+        &self,
+        calendar_id: &str,
+        name: &str,
+    ) -> Result<(), ApiError> {
+        let body = serde_json::json!({ "summaryOverride": name });
+        self.send(
+            Method::PATCH,
+            &["users", "me", "calendarList", calendar_id],
+            &[],
+            Some(&body),
+            None,
+        )
+        .await
+        .map_err(gone_if_missing)?;
+        Ok(())
+    }
+
     /// Sets the colour the account sees a calendar in: one of Google's 24 calendar
     /// colours, by its `colorId`.
     pub async fn set_calendar_color(
@@ -1458,6 +1478,13 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
+        Mock::given(method("PATCH"))
+            .and(path("/users/me/calendarList/c1@group"))
+            .and(body_json(json!({"summaryOverride": "Mine"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
         Mock::given(method("DELETE"))
             .and(path("/calendars/c1@group"))
             .respond_with(ResponseTemplate::new(204))
@@ -1478,6 +1505,7 @@ mod tests {
         assert_eq!(id, "c1@group");
         client.rename_calendar(&id, "Travel").await.unwrap();
         client.set_calendar_color(&id, 8).await.unwrap();
+        client.set_calendar_own_name(&id, "Mine").await.unwrap();
         client.delete_calendar(&id).await.unwrap();
         assert!(matches!(
             client.delete_calendar("gone@group").await,

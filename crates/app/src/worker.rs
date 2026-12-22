@@ -1467,7 +1467,18 @@ impl Worker {
                 client.create_calendar(name, &zone).await.map(|_| ())
             }
             CalendarChange::Rename { calendar_id, name } => {
-                client.rename_calendar(calendar_id, name).await
+                // A calendar the account gave a name of its own is listed by that name:
+                // that is the one the user sees, and changes.
+                let own_name = open_store()?
+                    .calendars()?
+                    .into_iter()
+                    .find(|c| c.account_id == account && c.entry.id == *calendar_id)
+                    .is_some_and(|c| c.entry.summary_override.is_some());
+                if own_name {
+                    client.set_calendar_own_name(calendar_id, name).await
+                } else {
+                    client.rename_calendar(calendar_id, name).await
+                }
             }
             CalendarChange::Color {
                 calendar_id,
