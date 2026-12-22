@@ -15,6 +15,7 @@ use gcal_core::recurrence::{
 };
 use gcal_core::reminders::{MAX_MINUTES, fire_times, popup_minutes};
 use gcal_core::schedule::{DayPart, ScheduleEntry, now_marker, schedule};
+use gcal_core::search;
 use gcal_core::text::plain_text;
 use gcal_core::week::{WeekLayout, layout_days, local_day_start};
 use gcal_core::{CalendarListEntry, Event, EventTime, ResponseStatus};
@@ -62,6 +63,9 @@ const UNDO_PERIOD: StdDuration = StdDuration::from_secs(10);
 const MINI_MONTH_DAYS: i64 = 42;
 /// How many days ahead the schedule view lists.
 const SCHEDULE_DAYS: i64 = 30;
+/// How far back and ahead a search looks, in days: a series repeating for ever must
+/// not be expanded without end.
+const SEARCH_REACH: i64 = 2 * 365;
 /// Hour at the top of the grid when the window opens, like the web interface.
 const FIRST_VISIBLE_HOUR: i32 = 7;
 const FALLBACK_COLOR: Color = Color::from_rgb_u8(0x03, 0x9b, 0xe5);
@@ -1382,6 +1386,10 @@ struct View {
     mini_month: Cell<NaiveDate>,
     mini_days: Rc<VecModel<MiniDay>>,
     span: Cell<Span>,
+    /// The words searched for, while search results are shown instead of the view.
+    search: RefCell<Option<Vec<String>>>,
+    /// The first row of the schedule's list on or after today.
+    schedule_today_row: Cell<i32>,
     /// The notifications to show while the app runs (see `rebuild_reminders`).
     reminders: RefCell<Reminders>,
     /// How many more pages of days the schedule shows, after scrolling to its end.
@@ -1441,6 +1449,12 @@ struct View {
 impl View {
     /// The first day shown and how many days are.
     fn range(&self) -> (NaiveDate, i64) {
+        if self.search.borrow().is_some() {
+            return (
+                self.today() - Duration::days(SEARCH_REACH),
+                2 * SEARCH_REACH + 1,
+            );
+        }
         self.span
             .get()
             .range_extended(self.anchor.get(), self.schedule_pages.get())
@@ -1539,13 +1553,21 @@ impl View {
     }
 
     fn try_refresh(&self, ui: &AppWindow) -> Result<()> {
-        let span = self.span.get();
+        let search = self.search.borrow().clone();
+        ui.set_searching(search.is_some());
+        let chosen = self.span.get();
+        ui.set_view_index(Span::ALL.iter().position(|s| *s == chosen).unwrap_or(0) as i32);
+        // Search results are a schedule of what matched.
+        let span = if search.is_some() {
+            Span::Schedule
+        } else {
+            chosen
+        };
         let (week_start, days) = self.range();
         let is_month = span == Span::Month;
         let is_schedule = span == Span::Schedule;
         let is_year = span == Span::Year;
         let today = self.today();
-        ui.set_view_index(Span::ALL.iter().position(|s| *s == span).unwrap_or(0) as i32);
         self.drawn_today.set(Some(today));
         ui.set_period_title(span.title(self.anchor.get()).into());
         if is_month {
@@ -1624,6 +1646,9 @@ impl View {
             let shown = calendars[calendar].shown;
             single_instance(calendar, &e.event, from, to).filter(|_| shown)
         }));
+        if let Some(words) = &search {
+            instances.retain(|instance| search::matches(instance.event, words));
+        }
         let spans: Vec<_> = instances.iter().map(|i| (i.start, i.end)).collect();
         // Only one of the views is on screen; the models of the others are emptied.
         let layout = if !span.has_columns() {
@@ -1673,11 +1698,17 @@ impl View {
         // The web's red line for the present moment, as a row of its own (`None`).
         let mut listed: Vec<Option<&ScheduleEntry>> = entries.iter().map(Some).collect();
         if is_schedule
+            && search.is_none()
             && let Some(at) = now_marker(&entries, &spans, week_start, days, Utc::now(), self.zone)
         {
             listed.insert(at, None);
         }
         let today_index = (today - week_start).num_days() as i32;
+        let today_row = listed
+            .iter()
+            .position(|entry| entry.is_none_or(|entry| entry.day >= today_index))
+            .unwrap_or(listed.len());
+        self.schedule_today_row.set(today_row as i32);
         let mut previous_day = None;
         patch(
             &self.schedule,
@@ -1698,6 +1729,12 @@ impl View {
                     };
                     let day = week_start + Duration::days(i64::from(entry.day));
                     let first_of_day = previous_day.replace(entry.day) != Some(entry.day);
+                    // Results reach over years: the web names the year with each day.
+                    let day_name = if search.is_some() {
+                        day.format("%b %Y, %a")
+                    } else {
+                        day.format("%b, %a")
+                    };
                     let time = match (entry.part, spans[entry.index]) {
                         (DayPart::Whole, (EventTime::Timed(start), EventTime::Timed(end))) => {
                             format!("{} – {}", clock(start, self.zone), clock(end, self.zone))
@@ -1713,7 +1750,7 @@ impl View {
                         now: false,
                         first_of_day,
                         day_number: day.day().to_string().into(),
-                        day_name: day.format("%b, %a").to_string().to_uppercase().into(),
+                        day_name: day_name.to_string().to_uppercase().into(),
                         today: day == today,
                         time: time.into(),
                         title: title(entry.index),
@@ -2000,6 +2037,7 @@ impl View {
         self.anchor.set(anchor);
         self.mini_month.set(anchor);
         self.schedule_pages.set(0);
+        self.end_search();
         self.refresh();
     }
 
@@ -2075,6 +2113,31 @@ impl View {
         }
     }
 
+    /// Shows the events that contain every word of `query`, or ends the search if
+    /// nothing was typed.
+    fn run_search(&self, query: &str) {
+        let words = search::words(query);
+        if words.is_empty() {
+            self.end_search();
+        } else {
+            self.search.replace(Some(words));
+        }
+        self.refresh();
+        if let Some(ui) = self.ui.upgrade() {
+            // The list starts at today, as the web's does; earlier results are above.
+            ui.invoke_scroll_schedule_to_row(self.schedule_today_row.get());
+        }
+    }
+
+    /// Back to the view from search results.
+    fn end_search(&self) {
+        self.search.replace(None);
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_search_open(false);
+            ui.set_searching(false);
+        }
+    }
+
     /// Reads the settings kept in the cache and shows them.
     fn load_prefs(&self) {
         let number =
@@ -2093,6 +2156,7 @@ impl View {
     fn set_span(&self, span: Span) {
         self.span.set(span);
         self.schedule_pages.set(0);
+        self.end_search();
         if let Some(index) = Span::ALL.iter().position(|s| *s == span) {
             let _ = self.store.set_setting(LAST_VIEW, &index.to_string());
         }
@@ -2105,7 +2169,7 @@ impl View {
         let (shown_first, shown_days) = self.range();
         let today = self.today();
         // Marking every day of a month or of the schedule would say nothing.
-        let marks_range = self.span.get().has_columns();
+        let marks_range = self.span.get().has_columns() && self.search.borrow().is_none();
         ui.set_mini_title(month.format("%B %Y").to_string().into());
         patch(
             &self.mini_days,
@@ -3320,6 +3384,8 @@ pub fn run(hidden: bool) -> Result<()> {
         mini_days: Rc::default(),
         span: Cell::new(Span::Week),
         schedule_pages: Cell::new(0),
+        search: RefCell::default(),
+        schedule_today_row: Cell::new(0),
         reminders: RefCell::new(Reminders {
             // Nothing that fell before the app started is shown.
             checked: Utc::now(),
@@ -3655,12 +3721,26 @@ pub fn run(hidden: bool) -> Result<()> {
             }
         }
     });
+    ui.on_search({
+        let view = view.clone();
+        move |text| view.run_search(&text)
+    });
+    ui.on_search_closed({
+        let view = view.clone();
+        move || {
+            view.end_search();
+            view.refresh();
+        }
+    });
     ui.on_schedule_end_reached({
         let view = view.clone();
         move || {
             // A bound, so that a stuck scroll cannot make the list grow for ever:
             // about two years.
-            if view.span.get() == Span::Schedule && view.schedule_pages.get() < 24 {
+            if view.span.get() == Span::Schedule
+                && view.search.borrow().is_none()
+                && view.schedule_pages.get() < 24
+            {
                 view.schedule_pages.set(view.schedule_pages.get() + 1);
                 view.refresh();
             }

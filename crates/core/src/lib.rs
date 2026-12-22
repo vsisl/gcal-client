@@ -6,6 +6,7 @@ pub mod month;
 pub mod recurrence;
 pub mod reminders;
 pub mod schedule;
+pub mod search;
 pub mod text;
 pub mod week;
 

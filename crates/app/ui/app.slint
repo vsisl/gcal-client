@@ -722,9 +722,29 @@ export component AppWindow inherits Window {
     // Which entry of the view switcher is active: 0 day, 1 week, 2 month, 3 four days,
     // 4 schedule.
     in property <int> view-index: 1;
-    property <bool> is-month: root.view-index == 2;
-    property <bool> is-schedule: root.view-index == 4;
-    property <bool> is-year: root.view-index == 5;
+    // Search results take the place of the view, as a schedule of what matched.
+    property <bool> is-month: root.view-index == 2 && !root.searching;
+    property <bool> is-schedule: root.view-index == 4 || root.searching;
+    property <bool> is-year: root.view-index == 5 && !root.searching;
+    // The search field is in the top bar (/ or the Search button).
+    in-out property <bool> search-open;
+    // Results are shown (Rust says so once a search ran).
+    in-out property <bool> searching;
+    in-out property <string> search-text;
+    callback search(string);
+    callback search-closed();
+    function close-search() {
+        root.search-open = false;
+        root.search-text = "";
+        root.search-closed();
+        keys.focus();
+    }
+    public function scroll-schedule-to-row(row: int) {
+        // From the rows themselves: the list's laid-out height is not updated yet when
+        // its rows have just changed. Search results have no row for the present moment,
+        // so every row is 40px, below 8px of padding and above 16px.
+        agenda-scroll.viewport-y = -Math.max(0px, Math.min(row * 40px, root.schedule.length * 40px + 24px - agenda-scroll.height));
+    }
     // The views in the order of their numbers, and the key of each. The fourth has as
     // many days as the settings say.
     in property <int> custom-days: 4;
@@ -1199,6 +1219,10 @@ export component AppWindow inherits Window {
                 }
                 return accept;
             }
+            if ((root.search-open || root.searching) && event.text == Key.Escape && !root.detail-visible && !root.settings-visible && !root.help-visible) {
+                root.close-search();
+                return accept;
+            }
             if (event.modifiers.control && (event.text == "+" || event.text == "=")) {
                 root.zoom-by(1);
                 return accept;
@@ -1242,6 +1266,10 @@ export component AppWindow inherits Window {
             }
             if (event.text == "g") {
                 root.goto-visible = true;
+                return accept;
+            }
+            if (event.text == "/") {
+                root.search-open = true;
                 return accept;
             }
             if (root.view-menu-visible) {
@@ -1355,7 +1383,36 @@ export component AppWindow inherits Window {
                 padding-right: 16px;
                 spacing: 8px;
 
-                VerticalLayout {
+                // Searching: a way back and the field, in place of the navigation.
+                if root.search-open || root.searching: VerticalLayout {
+                    alignment: center;
+                    TextButton {
+                        text: "←";
+                        width: 36px;
+                        accessible-label: @tr("Back");
+                        clicked => {
+                            root.close-search();
+                        }
+                    }
+                }
+                if root.search-open || root.searching: VerticalLayout {
+                    alignment: center;
+                    Field {
+                        width: 480px;
+                        hint: @tr("Search");
+                        value: root.search-text;
+                        take-focus: true;
+                        edited(text) => {
+                            root.search-text = text;
+                        }
+                        accepted(text) => {
+                            root.search-text = text;
+                            root.search(text);
+                        }
+                    }
+                }
+
+                if !root.search-open && !root.searching: VerticalLayout {
                     alignment: center;
                     TextButton {
                         text: @tr("Today");
@@ -1366,7 +1423,7 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                VerticalLayout {
+                if !root.search-open && !root.searching: VerticalLayout {
                     alignment: center;
                     TextButton {
                         text: "‹";
@@ -1378,7 +1435,7 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                VerticalLayout {
+                if !root.search-open && !root.searching: VerticalLayout {
                     alignment: center;
                     TextButton {
                         text: "›";
@@ -1390,7 +1447,7 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                Text {
+                if !root.search-open && !root.searching: Text {
                     text: root.period-title;
                     font-size: 22px;
                     color: Theme.text;
@@ -1410,6 +1467,16 @@ export component AppWindow inherits Window {
                     horizontal-alignment: right;
                     overflow: elide;
                     max-width: 420px;
+                }
+
+                if !root.search-open && !root.searching: VerticalLayout {
+                    alignment: center;
+                    TextButton {
+                        text: @tr("Search");
+                        clicked => {
+                            root.search-open = true;
+                        }
+                    }
                 }
 
                 // The view, as a button that opens the list of views, as on the web.
@@ -2411,7 +2478,7 @@ export component AppWindow inherits Window {
                     }
                     }
                     // The schedule: the coming days' events as a list.
-                    Flickable {
+                    agenda-scroll := Flickable {
                         visible: root.is-schedule;
                         interactive: false;
                         content-height: agenda.preferred-height;
@@ -2538,7 +2605,7 @@ export component AppWindow inherits Window {
                             }
                             if root.schedule.length == 0: Text {
                                 height: 80px;
-                                text: @tr("Nothing planned in these days.");
+                                text: root.searching ? @tr("No events match your search.") : @tr("Nothing planned in these days.");
                                 font-size: 14px;
                                 color: Theme.text-dim;
                                 horizontal-alignment: center;
@@ -4527,6 +4594,7 @@ export component AppWindow inherits Window {
                     ShortcutColumn {
                         lines: [
                             { head: true, what: @tr("Application") },
+                            { keys: "/", what: @tr("Search") },
                             { keys: "q", what: @tr("Open create dialogue (all-day event)") },
                             { keys: "Shift+C", what: @tr("Open create dialogue (timed event)") },
                             { keys: "s", what: @tr("Settings") },
