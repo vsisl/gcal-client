@@ -840,6 +840,8 @@ export component AppWindow inherits Window {
     callback go-next();
     callback set-view(int);
     callback event-clicked(int);
+    // A notification was clicked: which occurrence it is for (Rust's own text).
+    callback open-from-notification(string);
     callback open-link(string);
     in property <EventDetail> detail;
     in-out property <bool> detail-visible;
@@ -971,7 +973,7 @@ export component AppWindow inherits Window {
     // "account/calendar"; empty when none.
     property <string> confirm-unsubscribe;
     // The settings card, opened with "s" or its button.
-    property <bool> settings-visible;
+    in-out property <bool> settings-visible;
     // Whether the settings card shows its page of permissions.
     property <bool> settings-permissions;
     // The hours' labels beside the day columns, in the clock that was chosen.
@@ -1164,7 +1166,7 @@ export component AppWindow inherits Window {
         }
     }
 
-    function show-detail(instance: int, x: length, y: length) {
+    public function show-detail(instance: int, x: length, y: length) {
         detail-instance = instance;
         detail-x = x;
         detail-y = y;

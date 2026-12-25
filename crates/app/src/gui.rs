@@ -1592,6 +1592,9 @@ struct Upcoming {
     at: DateTime<Utc>,
     /// Which notification of which occurrence of which event it is, to show it once.
     key: String,
+    /// The occurrence it is for, to open when the notification is clicked
+    /// (`OpenEvent::encode`).
+    open: String,
     title: String,
     body: String,
 }
@@ -1608,6 +1611,55 @@ struct Reminders {
     built: Option<DateTime<Utc>>,
     /// Sorted by time.
     upcoming: Vec<Upcoming>,
+}
+
+/// An occurrence a notification is for, passed through the worker as text and back
+/// when the notification is clicked.
+#[derive(Debug, Clone, PartialEq)]
+struct OpenEvent {
+    account: AccountId,
+    calendar_id: String,
+    /// The event's id, or its series' for an occurrence not changed on its own.
+    event_id: String,
+    /// When the occurrence starts (`EventTime::timestamp`).
+    start: i64,
+    /// The day it is on, on the computer's clock.
+    day: NaiveDate,
+}
+
+impl OpenEvent {
+    fn encode(&self) -> String {
+        format!(
+            "{}\t{}\t{}\t{}\t{}",
+            self.account, self.calendar_id, self.event_id, self.start, self.day
+        )
+    }
+
+    fn decode(text: &str) -> Option<OpenEvent> {
+        let mut parts = text.split('\t');
+        Some(OpenEvent {
+            account: parts.next()?.parse().ok()?,
+            calendar_id: parts.next()?.to_owned(),
+            event_id: parts.next()?.to_owned(),
+            start: parts.next()?.parse().ok()?,
+            day: parts.next()?.parse().ok()?,
+        })
+    }
+}
+
+/// The instance on screen that `open` stands for: by account, calendar, event (or
+/// the series an unchanged occurrence belongs to) and start.
+fn find_instance(targets: &[Target], open: &OpenEvent) -> Option<usize> {
+    targets.iter().position(|t| {
+        let event = t.event_id == open.event_id
+            || t.occurrence
+                .as_ref()
+                .is_some_and(|o| o.series_id == open.event_id);
+        t.account == open.account
+            && t.calendar_id == open.calendar_id
+            && event
+            && t.start.timestamp() == open.start
+    })
 }
 
 /// A notification is shown only while it is current: after the computer slept for
@@ -2359,6 +2411,25 @@ impl View {
         ui.set_zone_label(zone_abbreviation(day, self.zone).into());
     }
 
+    /// A notification was clicked: the window comes forward on the occurrence's day
+    /// with its details open.
+    fn open_from_notification(&self, text: &str) {
+        let (Some(ui), Some(open)) = (self.ui.upgrade(), OpenEvent::decode(text)) else {
+            return;
+        };
+        let _ = ui.show();
+        // Cards over the calendar would hide the details.
+        ui.set_settings_visible(false);
+        ui.set_options_visible(false);
+        self.show(open.day);
+        let found = find_instance(&self.targets.borrow(), &open);
+        if let Some(index) = found {
+            let window = ui.window();
+            let width = window.size().to_logical(window.scale_factor()).width;
+            ui.invoke_show_detail(index as i32, width / 2.0 - 200.0, 120.0);
+        }
+    }
+
     /// Opens the editor's small month (field 1: start date, 2: end date) or its list of
     /// times (3: start, 4: end), from what the field holds.
     fn open_picker(&self, field: i32) {
@@ -2564,9 +2635,21 @@ impl View {
                     at.timestamp()
                 );
                 if reminder_wanted(&reminders, &key, at, now) {
+                    let day = match instance.start {
+                        EventTime::AllDay(day) => day,
+                        EventTime::Timed(start) => start.with_timezone(&self.zone).date_naive(),
+                    };
+                    let open = OpenEvent {
+                        account: calendar.account_id,
+                        calendar_id: calendar.entry.id.clone(),
+                        event_id: instance.event.id.clone(),
+                        start: instance.start.timestamp(),
+                        day,
+                    };
                     upcoming.push(Upcoming {
                         at,
                         key,
+                        open: open.encode(),
                         title: instance
                             .event
                             .summary
@@ -2605,6 +2688,7 @@ impl View {
             let _ = self.commands.send(Command::Notify {
                 title: reminder.title,
                 body: reminder.body,
+                open: reminder.open,
             });
         }
     }
@@ -4392,6 +4476,10 @@ pub fn run(hidden: bool) -> Result<()> {
         }
     });
     ui.set_picker_days(ModelRc::from(view.picker_days.clone()));
+    ui.on_open_from_notification({
+        let view = view.clone();
+        move |text| view.open_from_notification(&text)
+    });
     ui.on_custom_open({
         let view = view.clone();
         move || view.open_custom_repeat()
@@ -5097,6 +5185,47 @@ mod tests {
     }
 
     #[test]
+    fn a_clicked_notification_finds_its_occurrence() {
+        let at = |text: &str| EventTime::Timed(text.parse().unwrap());
+        let target = |event_id: &str, series: Option<&str>, start: &str| Target {
+            account: 1,
+            calendar_id: "c".into(),
+            event_id: event_id.into(),
+            etag: None,
+            occurrence: series.map(|s| Occurrence {
+                series_id: s.into(),
+                original_start: at(start),
+                changed: false,
+            }),
+            movable: true,
+            guests: false,
+            can_answer: false,
+            start: at(start),
+            end: at(start),
+        };
+        let targets = [
+            target("x", None, "2026-12-22T08:00:00Z"),
+            target("s_20261222", Some("s"), "2026-12-22T09:00:00Z"),
+            target("s_20261223", Some("s"), "2026-12-23T09:00:00Z"),
+        ];
+        let open = OpenEvent {
+            account: 1,
+            calendar_id: "c".into(),
+            event_id: "s".into(),
+            start: at("2026-12-23T09:00:00Z").timestamp(),
+            day: "2026-12-23".parse().unwrap(),
+        };
+        assert_eq!(OpenEvent::decode(&open.encode()), Some(open.clone()));
+        assert_eq!(find_instance(&targets, &open), Some(2));
+        let elsewhere = OpenEvent {
+            calendar_id: "other".into(),
+            ..open.clone()
+        };
+        assert_eq!(find_instance(&targets, &elsewhere), None);
+        assert_eq!(OpenEvent::decode("1\tc"), None);
+    }
+
+    #[test]
     fn a_move_carries_the_changes_and_is_undone_by_moving_back() {
         let at = |text: &str| EventTime::Timed(text.parse().unwrap());
         let plain = Target {
@@ -5206,6 +5335,7 @@ mod tests {
         let upcoming = |time: &str, title: &str| Upcoming {
             at: at(time),
             key: title.into(),
+            open: String::new(),
             title: title.into(),
             body: String::new(),
         };

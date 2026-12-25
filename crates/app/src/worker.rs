@@ -5,7 +5,7 @@
 //! window's event loop.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -81,10 +81,12 @@ pub enum Command {
         account: AccountId,
         change: CalendarChange,
     },
-    /// Shows a notification on the desktop: an event's reminder.
+    /// Shows a notification on the desktop: an event's reminder. `open` is handed back
+    /// to the window when it is clicked.
     Notify {
         title: String,
         body: String,
+        open: String,
     },
     Pictures {
         account: AccountId,
@@ -297,7 +299,10 @@ struct Worker {
     /// service reads markup in a notification's text; found out when first needed.
     /// Held while a notification is sent, so that a burst of them opens one
     /// connection and sends them one after another.
-    bus: Rc<Mutex<Option<(zbus::Connection, bool)>>>,
+    bus: Rc<Mutex<Option<Bus>>>,
+    /// The notifications shown, by the id the service gave them, with what to open
+    /// when one is clicked.
+    notified: Rc<RefCell<VecDeque<(u32, String)>>>,
 }
 
 /// What the worker knows of profile pictures while the app runs.
@@ -417,6 +422,7 @@ async fn run(
         suggesting: Rc::default(),
         pictures: Rc::default(),
         bus: Rc::default(),
+        notified: Rc::default(),
     };
     while let Some(command) = commands.recv().await {
         // Each command runs as its own task: a sign-in waiting on the browser must not
@@ -483,9 +489,9 @@ async fn run(
                 Command::ManageCalendar { account, change } => {
                     worker.manage_calendar(account, change).await
                 }
-                Command::Notify { title, body } => {
+                Command::Notify { title, body, open } => {
                     // A desktop without a notification service is no error to show.
-                    if let Err(error) = worker.notify_desktop(&title, &body).await {
+                    if let Err(error) = worker.notify_desktop(&title, &body, open).await {
                         eprintln!("A notification could not be shown: {error}");
                     }
                     Ok(())
@@ -1020,13 +1026,15 @@ impl Worker {
 
     /// Shows a notification through the desktop's notification service
     /// (org.freedesktop.Notifications), under the app's name and icon.
-    async fn notify_desktop(&self, title: &str, body: &str) -> Result<()> {
+    async fn notify_desktop(&self, title: &str, body: &str, open: String) -> Result<()> {
         use std::collections::HashMap;
         use zbus::Variant as Value;
-        const SERVICE: &str = "org.freedesktop.Notifications";
-        const PATH: &str = "/org/freedesktop/Notifications";
         let mut held = self.bus.lock().await;
-        let (bus, markup) = match held.clone() {
+        let Bus {
+            connection: bus,
+            markup,
+            actions: clickable,
+        } = match held.clone() {
             Some(found) => found,
             None => {
                 let bus = zbus::Connection::session().await?;
@@ -1035,9 +1043,20 @@ impl Worker {
                     .await?
                     .body()
                     .deserialize()?;
-                let markup = capabilities.iter().any(|c| c == "body-markup");
-                *held = Some((bus.clone(), markup));
-                (bus, markup)
+                let found = Bus {
+                    connection: bus.clone(),
+                    markup: capabilities.iter().any(|c| c == "body-markup"),
+                    actions: capabilities.iter().any(|c| c == "actions"),
+                };
+                if found.actions {
+                    tokio::task::spawn_local(listen_for_clicks(
+                        bus,
+                        self.notified.clone(),
+                        self.ui.clone(),
+                    ));
+                }
+                *held = Some(found.clone());
+                found
             }
         };
         // The text comes from events, some of them in strangers' calendars: where the
@@ -1051,7 +1070,12 @@ impl Worker {
             ("desktop-entry", Value::from(crate::gui::APP_ID)),
             ("category", Value::from("x-gnome.calendar")),
         ]);
-        let actions: Vec<&str> = Vec::new();
+        // "default" is a click on the notification itself.
+        let actions: Vec<&str> = if clickable {
+            vec!["default", "Open"]
+        } else {
+            Vec::new()
+        };
         // -1: the desktop decides how long it stays.
         let message = (
             "Calendar",
@@ -1064,12 +1088,15 @@ impl Worker {
             -1i32,
         );
         // A notification service that does not answer must not hold up the ones after.
-        tokio::time::timeout(
+        let reply = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             bus.call_method(Some(SERVICE), PATH, Some(SERVICE), "Notify", &message),
         )
         .await
         .context("the notification service did not answer")??;
+        if clickable && let Ok(id) = reply.body().deserialize::<u32>() {
+            remember_notification(&mut self.notified.borrow_mut(), id, open);
+        }
         Ok(())
     }
 
@@ -1762,6 +1789,73 @@ fn restorable(mut resource: Value) -> Value {
     resource
 }
 
+const SERVICE: &str = "org.freedesktop.Notifications";
+const PATH: &str = "/org/freedesktop/Notifications";
+
+/// The session bus as the notifications use it, and what the notification service
+/// can do: read markup in the text, offer actions (a click on the notification).
+#[derive(Clone)]
+struct Bus {
+    connection: zbus::Connection,
+    markup: bool,
+    actions: bool,
+}
+
+/// How many notifications are remembered for a click; the oldest are forgotten.
+const REMEMBERED_NOTIFICATIONS: usize = 200;
+
+fn remember_notification(notified: &mut VecDeque<(u32, String)>, id: u32, open: String) {
+    notified.retain(|(known, _)| *known != id);
+    notified.push_back((id, open));
+    while notified.len() > REMEMBERED_NOTIFICATIONS {
+        notified.pop_front();
+    }
+}
+
+/// Waits for clicks on the app's notifications (the service's ActionInvoked signal)
+/// and has the window open the occurrence a clicked one is for.
+async fn listen_for_clicks(
+    bus: zbus::Connection,
+    notified: Rc<RefCell<VecDeque<(u32, String)>>>,
+    ui: Weak<AppWindow>,
+) {
+    use futures_util::StreamExt;
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface(SERVICE)
+        .member("ActionInvoked")
+        .build();
+    let stream = match rule {
+        Ok(rule) => zbus::MessageStream::for_match_rule(rule, &bus, None).await,
+        Err(error) => Err(error),
+    };
+    let mut stream = match stream {
+        Ok(stream) => stream,
+        Err(error) => {
+            eprintln!("Clicks on notifications cannot be heard: {error}");
+            return;
+        }
+    };
+    while let Some(message) = stream.next().await {
+        let Ok(message) = message else { continue };
+        let Ok((id, action)) = message.body().deserialize::<(u32, String)>() else {
+            continue;
+        };
+        if action != "default" {
+            continue;
+        }
+        let open = {
+            let mut notified = notified.borrow_mut();
+            let at = notified.iter().position(|(known, _)| *known == id);
+            at.and_then(|at| notified.remove(at)).map(|(_, open)| open)
+        };
+        if let Some(open) = open {
+            let _ =
+                ui.upgrade_in_event_loop(move |ui| ui.invoke_open_from_notification(open.into()));
+        }
+    }
+}
+
 /// Text made safe for a notification service that reads markup in it.
 fn escape_markup(text: &str) -> String {
     text.replace('&', "&amp;")
@@ -1913,6 +2007,20 @@ mod tests {
             ]))),
             vec![Permission::Contacts, Permission::Directory]
         );
+    }
+
+    #[test]
+    fn notifications_are_remembered_for_a_click_up_to_a_bound() {
+        let mut notified = VecDeque::new();
+        for id in 0..(REMEMBERED_NOTIFICATIONS as u32 + 5) {
+            remember_notification(&mut notified, id, id.to_string());
+        }
+        assert_eq!(notified.len(), REMEMBERED_NOTIFICATIONS);
+        assert_eq!(notified.front().map(|(id, _)| *id), Some(5));
+        // An id the service gives again replaces the old one.
+        remember_notification(&mut notified, 10, "again".into());
+        assert_eq!(notified.iter().filter(|(id, _)| *id == 10).count(), 1);
+        assert_eq!(notified.back(), Some(&(10, "again".to_owned())));
     }
 
     #[test]

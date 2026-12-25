@@ -1754,6 +1754,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "dirs",
+ "futures-util",
  "gcal-core",
  "gcal-google",
  "gcal-store",
