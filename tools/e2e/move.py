@@ -34,6 +34,18 @@ def calendar_of(summary, master=False):
     return sorted({cid for (cid,) in rows(sql, summary)})
 
 
+def exact(name):
+    """The events on screen called exactly `name` (a label starts with the title,
+    then a comma): "AT series" must not find a leftover "AT series X"."""
+    return [h for h in find("ListItem") if label(h).split(",")[0] == name]
+
+
+def masters(summary):
+    return [json.loads(j) for (j,) in rows(
+        "select json from events where json_extract(json, '$.summary') = ? "
+        "and recurring_event_id is null", summary)]
+
+
 def by_label(role, text):
     return [h for h in find(role) if label(h) == text]
 
@@ -49,6 +61,14 @@ def choose(current, option):
 (email,), = rows("select email from accounts")
 if calendars_named(CAL):
     sys.exit(f"the test account already has a calendar called {CAL!r}; nothing was done")
+# Before anything is written: each fixture once, without guests (no question about
+# e-mails can come up), and nothing left from an earlier run.
+for name in ("AT drag", "AT series"):
+    found = masters(name)
+    if len(found) != 1 or found[0].get("attendees"):
+        sys.exit(f"expected one {name!r} without guests (insert the fixtures); nothing was done")
+if masters("AT drag moved"):
+    sys.exit("an 'AT drag moved' is left from an earlier run; nothing was done")
 time.sleep(4)
 key("w")
 ok = True
@@ -64,26 +84,31 @@ try:
         sys.exit("not exactly one second calendar; stopped")
     made = found[0]
 
-    # 1. A plain event there, and back by undo.
-    wait("the plain event is shown", lambda: len(items("AT drag")) == 1)
-    call("click_element", elementHandle=items("AT drag")[0]); time.sleep(0.4)
+    # 1. A plain event there with a new title, and back by undo: first moved back,
+    # then the title given back.
+    wait("the plain event is shown", lambda: len(exact("AT drag")) == 1)
+    call("click_element", elementHandle=exact("AT drag")[0]); time.sleep(0.4)
     key("e"); time.sleep(0.6)
-    own = [label(h) for h in find("Combobox") if label(h) in (email,)]
-    ok &= wait("the editor offers the calendars", lambda: bool(own), 2)
+    ok &= wait("the editor offers the calendars",
+               lambda: email in [label(h) for h in find("Combobox")], 5)
+    click("TextInput", "Add title"); key("\uf72b")
+    for ch in " moved": key(ch)
     choose(email, CAL)
     shot("move-chosen")
     click("Button", "Save")
-    ok &= wait("plain: in the second calendar at Google", lambda: calendar_of("AT drag") == [made], 60)
+    ok &= wait("plain: renamed and in the second calendar at Google",
+               lambda: calendar_of("AT drag moved") == [made] and not calendar_of("AT drag"), 60)
     # The cache follows the move before the worker answers (it syncs first): the
     # undo is offered only then.
     ok &= wait("undo offered", lambda: bool(by_label("Button", "Undo")), 30)
     key("z")
-    ok &= wait("undo: back in the account's own calendar", lambda: calendar_of("AT drag") == [email], 60)
+    ok &= wait("undo: back in the account's own calendar with its title",
+               lambda: calendar_of("AT drag") == [email] and not calendar_of("AT drag moved"), 60)
     time.sleep(11)
 
     # 2. One occurrence of a series cannot move alone; the whole series can.
-    wait("the series is shown", lambda: len(items("AT series")) >= 3)
-    call("click_element", elementHandle=items("AT series")[1]); time.sleep(0.4)
+    wait("the series is shown", lambda: len(exact("AT series")) >= 3)
+    call("click_element", elementHandle=exact("AT series")[1]); time.sleep(0.4)
     key("e"); time.sleep(0.6)
     choose(email, CAL)
     click("Button", "Save"); time.sleep(0.6)
@@ -93,13 +118,18 @@ try:
     click("Button", "OK")
     ok &= wait("and nothing moved", lambda: calendar_of("AT series", True) == [email], 3)
 
-    call("click_element", elementHandle=items("AT series")[1]); time.sleep(0.4)
+    # The refusal brings the editor back with what was typed; closed before trying
+    # again.
+    ok &= wait("the editor is back after the refusal", lambda: bool(by_label("Button", "Save")), 3)
+    if by_label("Button", "Save"):
+        key(ESC); time.sleep(0.4)
+    call("click_element", elementHandle=exact("AT series")[1]); time.sleep(0.4)
     key("e"); time.sleep(0.6)
     choose(email, CAL)
     click("Button", "Save"); time.sleep(0.6)
     key(DOWN); key(DOWN); key(ENTER)  # "All events"
     ok &= wait("all events: the series is in the second calendar", lambda: calendar_of("AT series", True) == [made], 60)
-    ok &= wait("and still shown, six times", lambda: len(items("AT series")) == 6)
+    ok &= wait("and still shown, six times", lambda: len(exact("AT series")) == 6)
     shot("move-series")
 finally:
     # The second calendar goes, with whatever is in it; only the one made here.
