@@ -18,10 +18,10 @@ anyhow = "1.0.104"
 chrono = "0.4.45"
 chrono-tz = "0.10.4"
 dirs = "7.0.0"
-gcal-core = { version = "0.2.0", path = "../core" }
-gcal-google = { version = "0.2.0", path = "../google" }
-gcal-store = { version = "0.2.0", path = "../store" }
-gcal-sync = { version = "0.2.0", path = "../sync" }
+gcal-core = { version = "0.3.0", path = "../core" }
+gcal-google = { version = "0.3.0", path = "../google" }
+gcal-store = { version = "0.3.0", path = "../store" }
+gcal-sync = { version = "0.3.0", path = "../sync" }
 iana-time-zone = "0.1.65"
 # Already built for Slint; only the formats Google serves profile pictures in.
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
