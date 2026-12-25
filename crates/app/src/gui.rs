@@ -779,6 +779,25 @@ fn time_choices(after: Option<(u32, u32)>, twelve_hour: bool) -> Vec<(u32, Strin
         .collect()
 }
 
+/// The start, as hour and minute, from which the end-time list counts lengths (the
+/// web's list, on into the next day), when the event is shorter than a day; `None`
+/// otherwise, when picking from such a list could shorten it to its first day.
+fn lengths_from(
+    start_date: &str,
+    start_time: &str,
+    end_date: &str,
+    end_time: &str,
+) -> Option<(u32, u32)> {
+    let date = |text: &str| NaiveDate::parse_from_str(text.trim(), "%Y-%m-%d").ok();
+    let time = |text: &str| chrono::NaiveTime::parse_from_str(text.trim(), "%H:%M").ok();
+    let start = date(start_date)?.and_time(time(start_time)?);
+    let end = date(end_date)?.and_time(time(end_time)?);
+    let length = (end - start).num_minutes();
+    (0..24 * 60)
+        .contains(&length)
+        .then(|| (start.hour(), start.minute()))
+}
+
 /// A file name from a calendar's name, which may come from anyone: no folders, no
 /// hidden file, nothing a desktop treats specially, and not too long.
 fn file_stem(name: &str) -> String {
@@ -2479,15 +2498,20 @@ impl View {
                         .ok()
                         .map(|t| (t.hour(), t.minute()))
                 };
-                // An end within a day of the start lists the lengths from the start, as
-                // the web's list does (on into the next day).
                 let days = match (date_of(&form.start_date), date_of(&form.end_date)) {
                     (Some(start), Some(end)) => Some((end - start).num_days()),
                     _ => None,
                 };
-                let after = (field == 4 && matches!(days, Some(0 | 1)))
-                    .then(|| time_of(&form.start_time))
-                    .flatten();
+                let after = if field == 4 {
+                    lengths_from(
+                        &form.start_date,
+                        &form.start_time,
+                        &form.end_date,
+                        &form.end_time,
+                    )
+                } else {
+                    None
+                };
                 self.picker_from_start.set(after.is_some());
                 let choices = time_choices(after, prefs().twelve_hour);
                 let labels: Vec<SharedString> =
@@ -5498,6 +5522,28 @@ mod tests {
             titles(take_due(&mut reminders, at("2026-12-22T09:00:00Z"))),
             ["to come"]
         );
+    }
+
+    #[test]
+    fn lengths_are_listed_only_for_an_event_shorter_than_a_day() {
+        assert_eq!(
+            lengths_from("2026-12-21", "9:00", "2026-12-21", "10:00"),
+            Some((9, 0))
+        );
+        assert_eq!(
+            lengths_from("2026-12-25", "23:00", "2026-12-26", "0:30"),
+            Some((23, 0))
+        );
+        // Monday 9:00 to Tuesday 11:00: from the list, 12:00 would end it on Monday.
+        assert_eq!(
+            lengths_from("2026-12-21", "9:00", "2026-12-22", "11:00"),
+            None
+        );
+        assert_eq!(
+            lengths_from("2026-12-21", "9:00", "2026-12-21", "8:00"),
+            None
+        );
+        assert_eq!(lengths_from("x", "9:00", "2026-12-21", "8:00"), None);
     }
 
     #[test]
