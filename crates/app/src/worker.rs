@@ -1900,10 +1900,13 @@ async fn listen_for_clicks(
     ui: Weak<AppWindow>,
 ) {
     use futures_util::StreamExt;
+    // Only from the notification service itself: the bus matches its name to its
+    // present owner, so another program cannot pretend a click.
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
+        .sender(SERVICE)
+        .path(PATH)
         .interface(SERVICE)
-        .member("ActionInvoked")
         .build();
     let stream = match rule {
         Ok(rule) => zbus::MessageStream::for_match_rule(rule, &bus, None).await,
@@ -1918,6 +1921,17 @@ async fn listen_for_clicks(
     };
     while let Some(message) = stream.next().await {
         let Ok(message) = message else { continue };
+        let member = message.header().member().map(|m| m.to_string());
+        if member.as_deref() == Some("NotificationClosed") {
+            // Gone from the screen: nothing to open any more.
+            if let Ok((id, _reason)) = message.body().deserialize::<(u32, u32)>() {
+                notified.borrow_mut().retain(|(known, _)| *known != id);
+            }
+            continue;
+        }
+        if member.as_deref() != Some("ActionInvoked") {
+            continue;
+        }
         let Ok((id, action)) = message.body().deserialize::<(u32, String)>() else {
             continue;
         };

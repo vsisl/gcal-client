@@ -2435,8 +2435,20 @@ impl View {
         // Cards over the calendar would hide the details.
         ui.set_settings_visible(false);
         ui.set_options_visible(false);
+        // The year shows no events: the day does.
+        if self.span.get() == Span::Year {
+            self.set_span(Span::Day);
+        }
         self.show(open.day);
         let found = find_instance(&self.targets.borrow(), &open);
+        if found.is_none() {
+            // Notifications come from every calendar, shown or not.
+            ui.set_notice(
+                "This event is in a calendar that is not shown. Tick the calendar in the \
+                 list on the left to see it."
+                    .into(),
+            );
+        }
         if let Some(index) = found {
             let window = ui.window();
             let width = window.size().to_logical(window.scale_factor()).width;
