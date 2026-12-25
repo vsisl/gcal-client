@@ -169,14 +169,30 @@ pub enum Edit {
         resource: Value,
     },
     /// The event (a whole series, if it is one) to another calendar of the account,
-    /// with `changes` made first. With an `etag`, only if the event still is the
-    /// version the window showed (Google's move itself takes no version).
+    /// with `changes`: made before the move (`changes_first`), or after it in the
+    /// calendar it went to (an undo: what was hidden for the other calendar is not put
+    /// back there first). With an `etag`, only if the event still is the version the
+    /// window showed; with `expected`, only if it still has those fields (an undo,
+    /// which cannot know the version a sync gives the moved event). Google's move
+    /// itself takes no version.
     Move {
         event_id: String,
         etag: Option<String>,
+        expected: Option<Value>,
         destination: String,
         changes: Option<Value>,
+        changes_first: bool,
     },
+}
+
+/// The parts of `Edit::Move`, handed to `Worker::move_event`.
+struct MoveEdit<'a> {
+    event_id: &'a str,
+    destination: &'a str,
+    etag: Option<String>,
+    expected: Option<Value>,
+    changes: Option<Value>,
+    changes_first: bool,
 }
 
 /// What exactly a deletion removes.
@@ -1353,12 +1369,20 @@ impl Worker {
             Edit::Move {
                 event_id,
                 etag,
+                expected,
                 destination,
                 changes,
+                changes_first,
             } => {
-                let now = self
-                    .move_event(account, calendar_id, &event_id, &destination, etag, changes)
-                    .await?;
+                let move_edit = MoveEdit {
+                    event_id: &event_id,
+                    destination: &destination,
+                    etag,
+                    expected,
+                    changes,
+                    changes_first,
+                };
+                let now = self.move_event(account, calendar_id, move_edit).await?;
                 Ok((String::new(), now))
             }
             Edit::Following {
@@ -1437,61 +1461,117 @@ impl Worker {
         Ok(changed["etag"].as_str().unwrap_or_default().to_owned())
     }
 
-    /// Moves an event to `destination`, after making `changes`; returns the version it
-    /// then has. The cache follows Google's answer.
+    /// Moves an event (see `Edit::Move`); returns the version it then has. The cache
+    /// follows Google's answers.
     async fn move_event(
         &self,
         account: AccountId,
         calendar_id: &str,
-        event_id: &str,
-        destination: &str,
-        etag: Option<String>,
-        changes: Option<Value>,
+        edit: MoveEdit<'_>,
     ) -> Result<String> {
+        let MoveEdit {
+            event_id,
+            destination,
+            etag,
+            expected,
+            changes,
+            changes_first,
+        } = edit;
         self.clear_error();
         let saving = self.start(|activity| &mut activity.saving);
         let mut store = open_store()?;
         let client = self.account_client(&store, account).await?;
         let gone = || anyhow::anyhow!("it no longer exists");
-        // The move takes no version: compare it first, so that a change made elsewhere
-        // is never carried over unseen.
-        if let Some(etag) = &etag {
+        // The move takes no version: compare first, so that a change made elsewhere is
+        // never carried over unseen.
+        if etag.is_some() || expected.is_some() {
             let found = self
                 .written(client.get_event(calendar_id, event_id).await)
                 .await?
                 .ok_or_else(gone)?;
-            if found["etag"].as_str() != Some(etag.as_str()) {
+            let same_version = etag
+                .as_deref()
+                .is_none_or(|etag| found["etag"].as_str() == Some(etag));
+            let same_fields = expected
+                .as_ref()
+                .is_none_or(|expected| still_has(&found, expected));
+            if !(same_version && same_fields) {
                 self.written::<()>(Err(ApiError::Changed)).await?;
             }
         }
-        if let Some(changes) = changes.filter(|c| c.as_object().is_some_and(|c| !c.is_empty())) {
+        let changes = changes.filter(|c| c.as_object().is_some_and(|c| !c.is_empty()));
+        let mut patched = false;
+        if changes_first && let Some(changes) = &changes {
             let answer = client
                 .patch_event(
                     calendar_id,
                     event_id,
-                    &changes,
+                    changes,
                     etag.as_deref(),
                     self.notify.get(),
                 )
                 .await;
             let changed = self.written(answer).await?.ok_or_else(gone)?;
             store.apply_event(account, calendar_id, &changed)?;
+            patched = true;
         }
         let answer = client
             .move_event(calendar_id, event_id, destination, self.notify.get())
             .await;
-        let moved = self.written(answer).await?.ok_or_else(gone)?;
+        let moved = match self.written(answer).await {
+            Ok(Some(moved)) => moved,
+            failed => {
+                let _ = self.sync_accounts().await;
+                let why = match failed {
+                    Err(error) => format!("{error:#}"),
+                    _ => "it no longer exists".to_owned(),
+                };
+                if patched {
+                    bail!(
+                        "the changes were saved, but it could not go to the other calendar ({why})"
+                    );
+                }
+                bail!("{why}");
+            }
+        };
         store.move_event(account, calendar_id, destination, &moved)?;
+        let mut now = moved["etag"].as_str().unwrap_or_default().to_owned();
+        if !changes_first && let Some(changes) = &changes {
+            // Where it went. Google gives a moved event a new version once more after
+            // answering the move (seen with the test account), so the version to patch
+            // under is read again, and the fields checked again with it.
+            let found = self
+                .written(client.get_event(destination, event_id).await)
+                .await?
+                .ok_or_else(gone)?;
+            if !expected
+                .as_ref()
+                .is_none_or(|expected| still_has(&found, expected))
+            {
+                self.written::<()>(Err(ApiError::Changed)).await?;
+            }
+            let version = found["etag"].as_str().map(str::to_owned);
+            let answer = client
+                .patch_event(destination, event_id, changes, version.as_deref(), false)
+                .await;
+            match self.written(answer).await {
+                Ok(Some(changed)) => {
+                    store.apply_event(account, destination, &changed)?;
+                    now = changed["etag"].as_str().unwrap_or_default().to_owned();
+                }
+                failed => {
+                    let _ = self.sync_accounts().await;
+                    let why = match failed {
+                        Err(error) => format!("{error:#}"),
+                        _ => "it no longer exists".to_owned(),
+                    };
+                    bail!("it went back, but its fields could not be given back ({why})");
+                }
+            }
+        }
         drop(saving);
         let _ = self.sync_accounts().await;
-        // Google gives a moved event a new version once more after answering the move
-        // (seen with the test account): the undo compares with the version the sync
-        // just brought, or it would always be refused.
-        let id = moved["id"].as_str().unwrap_or(event_id);
-        let synced = store
-            .event_json(account, destination, id)?
-            .and_then(|now| now["etag"].as_str().map(str::to_owned));
-        Ok(synced.unwrap_or_else(|| moved["etag"].as_str().unwrap_or_default().to_owned()))
+        Ok(now)
     }
 
     /// Creates an event at Google, saves what Google made of it and returns its

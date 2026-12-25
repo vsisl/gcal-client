@@ -1470,12 +1470,14 @@ enum UndoKind {
     /// Give one occurrence of a series these fields back; which event that is, the
     /// worker tells once it has changed or deleted it.
     Occurrence(serde_json::Value),
-    /// Move an event back to the calendar it came from, and give it these fields back
-    /// (an empty object for none). The undo's own calendar is where it went.
+    /// Move an event back to the calendar it came from, then give it these fields back
+    /// (an empty object for none), if it still has those the move gave it (`expected`).
+    /// The undo's own calendar is where it went.
     Move {
         event_id: String,
         back_to: String,
         changes: serde_json::Value,
+        expected: serde_json::Value,
     },
 }
 
@@ -1489,18 +1491,24 @@ const WHOLE_SERIES_ONLY: &str =
 fn with_move(
     planned: Option<(Edit, Option<UndoKind>)>,
     target: &Target,
+    series_etag: Option<String>,
     destination: &str,
 ) -> Result<(Edit, Option<UndoKind>), String> {
     let (event_id, etag, changes, undo) = match planned {
-        None => (
-            target
-                .occurrence
-                .as_ref()
-                .map_or(target.event_id.clone(), |o| o.series_id.clone()),
-            None,
-            None,
-            None,
-        ),
+        // Only the calendar changed. A series is moved under its own version, which
+        // the cache must have.
+        None => match &target.occurrence {
+            Some(occurrence) => match series_etag {
+                Some(etag) => (occurrence.series_id.clone(), Some(etag), None, None),
+                None => {
+                    return Err(
+                        "The series is not in this computer's copy yet: choose Refresh and try again."
+                            .to_owned(),
+                    );
+                }
+            },
+            None => (target.event_id.clone(), target.etag.clone(), None, None),
+        },
         Some((
             Edit::Event {
                 event_id,
@@ -1511,6 +1519,9 @@ fn with_move(
         )) => (event_id, etag, Some(changes), undo),
         Some(_) => return Err(WHOLE_SERIES_ONLY.to_owned()),
     };
+    if etag.is_none() {
+        return Err("The event's version is not known: choose Refresh and try again.".to_owned());
+    }
     let back = match undo {
         Some(UndoKind::Patch { changes, .. }) => changes,
         _ => serde_json::json!({}),
@@ -1518,14 +1529,17 @@ fn with_move(
     Ok((
         Edit::Move {
             event_id: event_id.clone(),
-            etag: etag.or_else(|| target.etag.clone().filter(|_| target.occurrence.is_none())),
+            etag,
+            expected: None,
             destination: destination.to_owned(),
-            changes,
+            changes: changes.clone(),
+            changes_first: true,
         },
         Some(UndoKind::Move {
             event_id,
             back_to: target.calendar_id.clone(),
             changes: back,
+            expected: changes.unwrap_or_else(|| serde_json::json!({})),
         }),
     ))
 }
@@ -3170,27 +3184,48 @@ impl View {
                 ui.set_draft_calendar(new.calendar as i32);
                 self.show_editor(&ui, new.form, Kept::default(), None, color);
             }
-            Some(Asked::Form(saved)) => {
-                let Saved {
-                    target,
-                    form,
-                    opened,
-                    kept,
-                    own,
-                    series,
-                    ..
-                } = *saved;
-                let color = self.calendar_color(&target);
-                ui.set_editor_new(false);
-                self.show_editor(&ui, form, kept, Some(target), color);
-                // Still a change to the event as it was first opened.
-                if let Some(editing) = self.editing.borrow_mut().as_mut() {
-                    editing.opened = opened;
-                    editing.own = own;
-                    editing.series = series;
-                }
-            }
+            Some(Asked::Form(saved)) => self.reopen_editor(&ui, *saved),
             Some(Asked::Drag(_) | Asked::Answer(..)) | None => {}
+        }
+    }
+
+    /// Brings the editor back with what was saved from it, the calendar chosen too.
+    fn reopen_editor(&self, ui: &AppWindow, saved: Saved) {
+        let Saved {
+            target,
+            form,
+            opened,
+            kept,
+            own,
+            series,
+            destination,
+            ..
+        } = saved;
+        let color = self.calendar_color(&target);
+        ui.set_editor_new(false);
+        let changed = target.occurrence.as_ref().is_none_or(|o| o.changed);
+        if let Some(resource) = if changed {
+            own.as_ref()
+        } else {
+            series.as_ref()
+        } {
+            self.offer_calendars(ui, &target, resource);
+        }
+        let chosen = destination.and_then(|destination| {
+            self.editor_move_calendars
+                .borrow()
+                .iter()
+                .position(|id| *id == destination)
+        });
+        self.show_editor(ui, form, kept, Some(target), color);
+        if let Some(chosen) = chosen {
+            ui.set_draft_calendar(chosen as i32);
+        }
+        // Still a change to the event as it was first opened.
+        if let Some(editing) = self.editing.borrow_mut().as_mut() {
+            editing.opened = opened;
+            editing.own = own;
+            editing.series = series;
         }
     }
 
@@ -3815,18 +3850,24 @@ impl View {
         ) {
             Ok(planned) if saved.destination.is_some() => {
                 let destination = saved.destination.clone().unwrap_or_default();
+                let series_etag = saved
+                    .series
+                    .as_ref()
+                    .and_then(|series| series["etag"].as_str().map(str::to_owned));
                 // Only a whole series moves, never one occurrence or a part.
                 let moved = if saved.target.occurrence.is_some() && scope != Scope::All {
                     Err(WHOLE_SERIES_ONLY.to_owned())
                 } else {
-                    with_move(planned, &saved.target, &destination)
+                    with_move(planned, &saved.target, series_etag, &destination)
                 };
                 match moved {
                     Ok((edit, undo)) => {
                         self.send_move(&saved.target, &destination, edit, undo, notify)
                     }
+                    // Said, and the editor comes back with what was typed.
                     Err(problem) => {
                         if let Some(ui) = self.ui.upgrade() {
+                            self.reopen_editor(&ui, saved);
                             ui.set_notice(problem.into());
                         }
                     }
@@ -4161,6 +4202,7 @@ impl View {
             event_id,
             back_to,
             changes,
+            expected,
         } = kind
         {
             // Answered like any change: it takes its place in the queue, without an
@@ -4172,11 +4214,15 @@ impl View {
             let _ = self.commands.send(Command::EditEvent {
                 account,
                 calendar_id,
+                // The fields the move gave it, not a version: a sync gives a moved
+                // event a new version without any change.
                 edit: Edit::Move {
                     event_id,
-                    etag,
+                    etag: None,
+                    expected: Some(expected),
                     destination: back_to,
                     changes: Some(changes),
+                    changes_first: false,
                 },
                 notify: false,
             });
@@ -5270,14 +5316,16 @@ mod tests {
             end: at("2026-12-22T10:00:00Z"),
         };
         // Only the calendar changed: a bare move, undone by moving back.
-        let (edit, undo) = with_move(None, &plain, "home").unwrap();
+        let (edit, undo) = with_move(None, &plain, None, "home").unwrap();
         assert_eq!(
             edit,
             Edit::Move {
                 event_id: "e".into(),
                 etag: Some("\"1\"".into()),
+                expected: None,
                 destination: "home".into(),
-                changes: None
+                changes: None,
+                changes_first: true,
             }
         );
         assert_eq!(
@@ -5285,8 +5333,23 @@ mod tests {
             Some(UndoKind::Move {
                 event_id: "e".into(),
                 back_to: "work".into(),
-                changes: serde_json::json!({})
+                changes: serde_json::json!({}),
+                expected: serde_json::json!({}),
             })
+        );
+        // A series moved alone needs its version.
+        let occurrence = Target {
+            occurrence: Some(Occurrence {
+                series_id: "s".into(),
+                original_start: at("2026-12-22T09:00:00Z"),
+                changed: true,
+            }),
+            ..plain.clone()
+        };
+        assert!(with_move(None, &occurrence, None, "home").is_err());
+        let (edit, _) = with_move(None, &occurrence, Some("\"7\"".into()), "home").unwrap();
+        assert!(
+            matches!(edit, Edit::Move { ref event_id, ref etag, .. } if event_id == "s" && etag.as_deref() == Some("\"7\""))
         );
         // With a new title: changed first, and given back on undo.
         let planned = Some((
@@ -5300,10 +5363,12 @@ mod tests {
                 changes: serde_json::json!({"summary": "Old"}),
             }),
         ));
-        let (edit, undo) = with_move(planned, &plain, "home").unwrap();
+        let (edit, undo) = with_move(planned, &plain, None, "home").unwrap();
         assert!(matches!(edit, Edit::Move { changes: Some(ref c), .. } if c["summary"] == "New"));
+        // The undo gives the old title back only if the event still has the new one.
         assert!(
-            matches!(undo, Some(UndoKind::Move { ref changes, .. }) if changes["summary"] == "Old")
+            matches!(undo, Some(UndoKind::Move { ref changes, ref expected, .. })
+            if changes["summary"] == "Old" && expected["summary"] == "New")
         );
         // One occurrence cannot move alone.
         let one = Some((
@@ -5318,7 +5383,7 @@ mod tests {
             None,
         ));
         assert_eq!(
-            with_move(one, &plain, "home").unwrap_err(),
+            with_move(one, &plain, None, "home").unwrap_err(),
             WHOLE_SERIES_ONLY
         );
     }
