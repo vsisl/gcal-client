@@ -1267,11 +1267,17 @@ export component AppWindow inherits Window {
                 }
                 return accept;
             }
+            if (root.editor-visible && root.custom-visible) {
+                // The custom card over the editor takes every key its fields did not:
+                // Ctrl+S must not save the event behind it.
+                if (event.text == Key.Escape) {
+                    root.custom-visible = false;
+                }
+                return accept;
+            }
             if (root.editor-visible) {
                 // Keys its fields did not take.
-                if (event.text == Key.Escape && root.custom-visible) {
-                    root.custom-visible = false;
-                } else if (event.text == Key.Escape && root.picker != 0) {
+                if (event.text == Key.Escape && root.picker != 0) {
                     root.picker = 0;
                 } else if (event.text == Key.Escape) {
                     root.editor-visible = false;

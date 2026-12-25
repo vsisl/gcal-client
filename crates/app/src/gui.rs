@@ -3593,10 +3593,31 @@ impl View {
             count: card.count.to_string(),
         };
         let start = shown_dates(start);
-        match editor::custom_rule_of(&fields, start, form.all_day, self.editor_zone()) {
+        let kept = self
+            .editing
+            .borrow()
+            .as_ref()
+            .map(|editing| editing.kept.clone())
+            .unwrap_or_default();
+        // What the card was opened with: its week's first day and exact end go on.
+        let previous = editor::rule_of_form(&form, &kept, start);
+        let rule = editor::custom_rule_of(
+            &fields,
+            start,
+            form.all_day,
+            self.editor_zone(),
+            previous.as_deref(),
+        );
+        match rule {
             Ok(rule) => {
-                // A rule that is one of the list's is chosen as that.
-                match editor::fixed_choice(&rule, start) {
+                // A rule that is one of the list's is chosen as that, unless the series
+                // has left-out or extra dates, which a choice of the list drops.
+                let fixed = if editor::has_extra_dates(&kept) {
+                    None
+                } else {
+                    editor::fixed_choice(&rule, start)
+                };
+                match fixed {
                     Some(choice) => {
                         window.repeat = choice as i32;
                         window.custom_rule = SharedString::new();

@@ -53,6 +53,14 @@ pub struct Repeat {
     /// For a monthly rule.
     pub monthly: MonthlyBy,
     pub end: End,
+    /// The week's first day, as the rule says it (WKST): it decides which weeks an
+    /// every-other-week rule falls in, so it is kept, never dropped.
+    pub week_start: Option<Weekday>,
+    /// The `UNTIL` value as the rule had it. Written back unchanged while the end
+    /// day stays the same and it suits the event (a date for an all-day event, an
+    /// instant for a timed one): a series cut just before an occurrence must stay cut
+    /// there, not at the end of that day.
+    pub until_text: Option<String>,
 }
 
 const DAYS: [(&str, Weekday); 7] = [
@@ -110,6 +118,8 @@ impl Repeat {
             weekdays: vec![start.weekday()],
             monthly: MonthlyBy::Day,
             end: End::Never,
+            week_start: None,
+            until_text: None,
         }
     }
 
@@ -145,17 +155,24 @@ impl Repeat {
         match self.end {
             End::Never => {}
             End::Count(count) => parts.push(format!("COUNT={}", count.clamp(1, MAX_COUNT))),
-            End::Until(day) if all_day => parts.push(format!("UNTIL={}", day.format("%Y%m%d"))),
             End::Until(day) => {
-                let last = day
-                    .and_time(NaiveTime::from_hms_opt(23, 59, 59).unwrap_or_default())
-                    .and_local_timezone(zone)
-                    .latest()
-                    .map(|local| local.with_timezone(&chrono::Utc));
-                if let Some(last) = last {
-                    parts.push(format!("UNTIL={}", last.format("%Y%m%dT%H%M%SZ")));
+                let kept = self.until_text.as_deref().filter(|text| {
+                    let suits = if all_day {
+                        text.len() == 8
+                    } else {
+                        text.ends_with('Z')
+                    };
+                    suits && until_day(text, zone) == Some(day)
+                });
+                match kept {
+                    Some(text) => parts.push(format!("UNTIL={text}")),
+                    None if all_day => parts.push(format!("UNTIL={}", day.format("%Y%m%d"))),
+                    None => parts.push(format!("UNTIL={}", end_of_day(day, zone))),
                 }
             }
+        }
+        if let Some(day) = self.week_start {
+            parts.push(format!("WKST={}", day_code(day)));
         }
         format!("RRULE:{}", parts.join(";"))
     }
@@ -168,6 +185,8 @@ impl Repeat {
         let mut interval = 1;
         let mut byday: Option<&str> = None;
         let mut end = End::Never;
+        let mut week_start = None;
+        let mut until_text = None;
         for part in rule.split(';').filter(|part| !part.is_empty()) {
             let (key, value) = part.split_once('=')?;
             match key.to_ascii_uppercase().as_str() {
@@ -190,9 +209,11 @@ impl Repeat {
                 "COUNT" => {
                     end = End::Count(value.parse().ok().filter(|n| (1..=MAX_COUNT).contains(n))?)
                 }
-                "UNTIL" => end = End::Until(until_day(value, zone)?),
-                // The week's first day matters only for rules this card cannot make.
-                "WKST" => {}
+                "UNTIL" => {
+                    end = End::Until(until_day(value, zone)?);
+                    until_text = Some(value.to_owned());
+                }
+                "WKST" => week_start = Some(day_of(value)?),
                 _ => return None,
             }
         }
@@ -203,6 +224,8 @@ impl Repeat {
             weekdays: Vec::new(),
             monthly: MonthlyBy::Day,
             end,
+            week_start,
+            until_text,
         };
         match (freq, byday) {
             (_, None) => {}
@@ -272,6 +295,19 @@ impl Repeat {
     }
 }
 
+/// The last second of `day` in `zone`, in UTC, as an `UNTIL` value. Where the clock
+/// skips that second (a change of the clocks at midnight), the second before the
+/// next day begins.
+fn end_of_day(day: NaiveDate, zone: Tz) -> String {
+    let next = (day + Duration::days(1)).and_time(NaiveTime::MIN);
+    let last = next
+        .and_local_timezone(zone)
+        .earliest()
+        .map(|start| start.with_timezone(&chrono::Utc) - Duration::seconds(1))
+        .unwrap_or_else(|| next.and_utc() - Duration::seconds(1));
+    last.format("%Y%m%dT%H%M%SZ").to_string()
+}
+
 /// The day an `UNTIL` value falls on in `zone`: a date as it is, an instant in UTC
 /// ("…Z") as the day it is there, a floating time as written.
 fn until_day(value: &str, zone: Tz) -> Option<NaiveDate> {
@@ -329,7 +365,10 @@ mod tests {
 
     fn round_trip(repeat: &Repeat, all_day: bool) {
         let line = repeat.to_rrule(all_day, ZONE);
-        assert_eq!(Repeat::parse(&line, ZONE).as_ref(), Some(repeat), "{line}");
+        let mut read = Repeat::parse(&line, ZONE).unwrap();
+        // The UNTIL text read along is what was written.
+        read.until_text = None;
+        assert_eq!(&read, repeat, "{line}");
     }
 
     #[test]
@@ -397,6 +436,47 @@ mod tests {
                 .end,
             End::Count(13)
         );
+    }
+
+    #[test]
+    fn the_weeks_first_day_and_an_exact_cut_are_kept() {
+        // Every other week on Tuesday and Sunday, weeks from Sunday: WKST changes
+        // which Sunday comes next, so it must survive a round trip.
+        let line = "RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=TU,SU;WKST=SU";
+        let repeat = Repeat::parse(line, ZONE).unwrap();
+        assert_eq!(repeat.week_start, Some(Weekday::Sun));
+        assert!(repeat.to_rrule(false, ZONE).contains("WKST=SU"));
+        // A series cut just before a 09:00 occurrence stays cut there.
+        let cut = Repeat::parse("RRULE:FREQ=DAILY;UNTIL=20270110T075959Z", ZONE).unwrap();
+        assert_eq!(
+            cut.to_rrule(false, ZONE),
+            "RRULE:FREQ=DAILY;UNTIL=20270110T075959Z"
+        );
+        // Another end day, or an all-day event, gets a new UNTIL.
+        let later = Repeat {
+            end: End::Until(day("2027-01-11")),
+            ..cut.clone()
+        };
+        assert_eq!(
+            later.to_rrule(false, ZONE),
+            "RRULE:FREQ=DAILY;UNTIL=20270111T225959Z"
+        );
+        assert_eq!(cut.to_rrule(true, ZONE), "RRULE:FREQ=DAILY;UNTIL=20270110");
+    }
+
+    #[test]
+    fn a_day_whose_last_second_the_clock_skips_still_ends() {
+        // Nuuk moves its clocks at midnight from 27 to 28 March 2027: 23:59:59 on the
+        // 27th exists, so the day ends there; the computation must give a value at all.
+        let nuuk = chrono_tz::America::Nuuk;
+        let repeat = Repeat {
+            end: End::Until(day("2027-03-27")),
+            ..Repeat::default_for(day("2027-03-01"))
+        };
+        assert!(repeat.to_rrule(false, nuuk).contains(";UNTIL=2027032"));
+        let line = repeat.to_rrule(false, nuuk);
+        let read = Repeat::parse(&line, nuuk).unwrap();
+        assert_eq!(read.end, End::Until(day("2027-03-27")));
     }
 
     #[test]
