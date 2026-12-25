@@ -180,6 +180,21 @@ export struct DraftCalendar {
 
 // The editor's fields. Dates are typed as 2026-11-17 and times as 9:30; the choices
 // are positions in the lists the editor shows.
+// The custom repeat card's fields, as the web's "Custom recurrence" has them.
+export struct CustomRepeat {
+    interval: string,
+    // 0 day, 1 week, 2 month, 3 year.
+    unit: int,
+    // The weekdays of a weekly rule, one bit each from Monday (1) to Sunday (64).
+    days: int,
+    // Which of `custom-monthly-labels`.
+    monthly: int,
+    // 0 never, 1 on a date, 2 after a number of times.
+    end: int,
+    until: string,
+    count: string,
+}
+
 export struct EditorForm {
     title: string,
     all-day: bool,
@@ -840,6 +855,16 @@ export component AppWindow inherits Window {
     // The repeat list, worded for the start date by Rust, with the custom rule when the
     // event has one.
     in property <[string]> editor-repeat-labels;
+    // The custom repeat card, over the editor; Rust fills it from the form's rule.
+    in-out property <bool> custom-visible;
+    in-out property <CustomRepeat> custom;
+    in property <[string]> custom-monthly-labels;
+    // The weekday toggles in the order of the week (it starts on the day the settings
+    // say): a letter, a name, and the day's bit in `custom.days`.
+    in property <[{letter: string, name: string, bit: int}]> custom-weekdays;
+    in-out property <string> custom-error;
+    callback custom-open();
+    callback custom-done(CustomRepeat);
     // The event's notifications: those usual in its calendar, or its own ones, one
     // line each (up to five). Rust keeps the list.
     in property <bool> editor-usual-notices;
@@ -1239,7 +1264,9 @@ export component AppWindow inherits Window {
             }
             if (root.editor-visible) {
                 // Keys its fields did not take.
-                if (event.text == Key.Escape && root.picker != 0) {
+                if (event.text == Key.Escape && root.custom-visible) {
+                    root.custom-visible = false;
+                } else if (event.text == Key.Escape && root.picker != 0) {
                     root.picker = 0;
                 } else if (event.text == Key.Escape) {
                     root.editor-visible = false;
@@ -3501,6 +3528,195 @@ export component AppWindow inherits Window {
                     }
                 }
             }
+            // The custom repeat card, as the web's "Custom recurrence".
+            if root.custom-visible: TouchArea {
+                z: 10;
+            }
+            if root.custom-visible: Rectangle {
+                z: 12;
+                x: (editor-card.width - self.width) / 2;
+                y: Math.max(0px, (editor-card.height - self.height) / 2);
+                width: Math.min(340px, editor-card.width);
+                height: Math.min(custom-box.preferred-height, editor-card.height);
+                background: Theme.card;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: Theme.line;
+                drop-shadow-blur: 16px;
+                drop-shadow-color: #00000040;
+                clip: true;
+                accessible-role: groupbox;
+                accessible-label: @tr("Custom recurrence");
+                TouchArea { }
+
+                custom-box := VerticalLayout {
+                    padding: 20px;
+                    padding-bottom: 12px;
+                    spacing: 10px;
+
+                    Text {
+                        text: @tr("Custom recurrence");
+                        font-size: 18px;
+                        color: Theme.text;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: @tr("Repeat every");
+                            font-size: 14px;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                        }
+                        Field {
+                            width: 56px;
+                            hint: "1";
+                            value: root.custom.interval;
+                            edited(text) => {
+                                root.custom.interval = text;
+                            }
+                        }
+                        Choice {
+                            options: [@tr("day"), @tr("week"), @tr("month"), @tr("year")];
+                            current: root.custom.unit;
+                            chosen(i) => {
+                                root.custom.unit = i;
+                            }
+                        }
+                    }
+
+                    if root.custom.unit == 1: Text {
+                        text: @tr("Repeat on");
+                        font-size: 14px;
+                        color: Theme.text;
+                    }
+                    if root.custom.unit == 1: HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+                        for day in root.custom-weekdays: Rectangle {
+                            property <bool> on: Math.mod(Math.floor(root.custom.days / day.bit), 2) == 1;
+                            width: 30px;
+                            height: 30px;
+                            border-radius: 15px;
+                            background: self.on ? Theme.accent : weekday-touch.has-hover ? Theme.selected : Theme.hover;
+                            accessible-role: checkbox;
+                            accessible-label: day.name;
+                            accessible-checked: self.on;
+                            accessible-action-default => {
+                                weekday-touch.clicked();
+                            }
+                            Text {
+                                text: day.letter;
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: parent.on ? Theme.on-accent : Theme.text;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            weekday-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.custom.days += parent.on ? -day.bit : day.bit;
+                                }
+                            }
+                        }
+                    }
+
+                    if root.custom.unit == 2: Choice {
+                        options: root.custom-monthly-labels;
+                        current: root.custom.monthly;
+                        chosen(i) => {
+                            root.custom.monthly = i;
+                        }
+                    }
+
+                    Text {
+                        text: @tr("Ends");
+                        font-size: 14px;
+                        color: Theme.text;
+                    }
+                    RadioRow {
+                        text: @tr("Never");
+                        selected: root.custom.end == 0;
+                        clicked => {
+                            root.custom.end = 0;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        RadioRow {
+                            width: 110px;
+                            text: @tr("On");
+                            selected: root.custom.end == 1;
+                            clicked => {
+                                root.custom.end = 1;
+                            }
+                        }
+                        Field {
+                            hint: "2027-03-22";
+                            value: root.custom.until;
+                            edited(text) => {
+                                root.custom.until = text;
+                                root.custom.end = 1;
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        RadioRow {
+                            width: 110px;
+                            text: @tr("After");
+                            selected: root.custom.end == 2;
+                            clicked => {
+                                root.custom.end = 2;
+                            }
+                        }
+                        Field {
+                            width: 64px;
+                            hint: "13";
+                            value: root.custom.count;
+                            edited(text) => {
+                                root.custom.count = text;
+                                root.custom.end = 2;
+                            }
+                        }
+                        Text {
+                            text: @tr("occurrences");
+                            font-size: 14px;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    if root.custom-error != "": Text {
+                        text: root.custom-error;
+                        font-size: 13px;
+                        color: Theme.danger;
+                        wrap: word-wrap;
+                    }
+
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 4px;
+                        TextButton {
+                            text: @tr("Cancel");
+                            height: 32px;
+                            clicked => {
+                                root.custom-visible = false;
+                            }
+                        }
+                        TextButton {
+                            text: @tr("Done");
+                            height: 32px;
+                            filled: true;
+                            clicked => {
+                                root.custom-done(root.custom);
+                            }
+                        }
+                    }
+                }
+            }
+
             if root.picker == 3 || root.picker == 4: Rectangle {
                 z: 11;
                 x: Math.max(0px, Math.min(root.picker-x - editor-card.absolute-position.x - 160px, editor-card.width - self.width));
@@ -3517,8 +3733,8 @@ export component AppWindow inherits Window {
                 accessible-role: list;
                 TouchArea { }
                 Flickable {
-                    viewport-height: root.picker-times.length * 32px;
-                    viewport-y: -Math.max(0px, Math.min(root.picker-time-row * 32px - 64px, root.picker-times.length * 32px - self.height));
+                    content-height: root.picker-times.length * 32px;
+                    content-y: -Math.max(0px, Math.min(root.picker-time-row * 32px - 64px, root.picker-times.length * 32px - self.height));
                     for label[i] in root.picker-times: Rectangle {
                         y: i * 32px;
                         height: 32px;
@@ -3692,7 +3908,12 @@ export component AppWindow inherits Window {
                             options: root.editor-repeat-labels;
                             current: root.editor.repeat;
                             chosen(i) => {
-                                root.editor.repeat = i;
+                                // The last entry, "Custom...", opens the card.
+                                if (i == root.editor-repeat-labels.length - 1) {
+                                    root.custom-open();
+                                } else {
+                                    root.editor.repeat = i;
+                                }
                             }
                         }
                     }

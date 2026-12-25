@@ -2998,6 +2998,7 @@ impl View {
         calendar_color: Color,
     ) {
         ui.set_picker(0);
+        ui.set_custom_visible(false);
         let colors: Vec<Color> = std::iter::once(calendar_color)
             .chain(EVENT_COLORS.iter().map(|(_, value)| rgb(*value)))
             .collect();
@@ -3225,9 +3226,109 @@ impl View {
         let labels: Vec<SharedString> =
             editor::repeat_labels(shown_dates(start), custom.as_deref(), self.zone)
                 .into_iter()
+                .chain(std::iter::once("Custom...".to_owned()))
                 .map(SharedString::from)
                 .collect();
         ui.set_editor_repeat_labels(ModelRc::from(Rc::new(VecModel::from(labels))));
+    }
+
+    /// The event's zone for writing its rule (`UNTIL`), else the computer's.
+    fn editor_zone(&self) -> Tz {
+        self.editing
+            .borrow()
+            .as_ref()
+            .and_then(|editing| editing.kept.start_zone.as_deref()?.parse().ok())
+            .unwrap_or(self.zone)
+    }
+
+    /// Opens the custom repeat card with the form's rule, or as the web's opens.
+    fn open_custom_repeat(&self) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let form = from_window(&ui.get_editor());
+        let Ok(start) = NaiveDate::parse_from_str(form.start_date.trim(), "%Y-%m-%d") else {
+            return ui.set_editor_error("The start date should look like 2026-11-17.".into());
+        };
+        let start = shown_dates(start);
+        let kept = self
+            .editing
+            .borrow()
+            .as_ref()
+            .map(|editing| editing.kept.clone())
+            .unwrap_or_default();
+        let rule = editor::rule_of_form(&form, &kept, start);
+        let fields = editor::custom_fields(rule.as_deref(), start, self.editor_zone());
+        ui.set_custom(CustomRepeat {
+            interval: fields.interval.into(),
+            unit: fields.unit as i32,
+            days: fields.days as i32,
+            monthly: fields.monthly as i32,
+            end: fields.end as i32,
+            until: fields.until.into(),
+            count: fields.count.into(),
+        });
+        let labels: Vec<SharedString> = editor::monthly_labels(start)
+            .into_iter()
+            .map(SharedString::from)
+            .collect();
+        ui.set_custom_monthly_labels(ModelRc::from(Rc::new(VecModel::from(labels))));
+        // The toggles in the week's order, from the day the settings say.
+        let first = prefs().week_start;
+        let days: Vec<_> = (0..7)
+            .map(|position| {
+                let day = (first + position) % 7;
+                let name = gcal_core::repeat::day_name(
+                    chrono::Weekday::try_from(day as u8).unwrap_or(chrono::Weekday::Mon),
+                );
+                // Slint orders the fields by name: bit, letter, name.
+                (
+                    1 << day,
+                    SharedString::from(name.chars().next().map(String::from).unwrap_or_default()),
+                    SharedString::from(name),
+                )
+            })
+            .collect();
+        ui.set_custom_weekdays(ModelRc::from(Rc::new(VecModel::from(days))));
+        ui.set_custom_error(SharedString::new());
+        ui.set_custom_visible(true);
+    }
+
+    /// The custom card's Done: the rule goes into the form, or what is wrong is said.
+    fn custom_repeat_done(&self, card: CustomRepeat) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let mut window = ui.get_editor();
+        let form = from_window(&window);
+        let Ok(start) = NaiveDate::parse_from_str(form.start_date.trim(), "%Y-%m-%d") else {
+            return ui.set_custom_error("The start date should look like 2026-11-17.".into());
+        };
+        let fields = editor::CustomFields {
+            interval: card.interval.to_string(),
+            unit: card.unit.max(0) as usize,
+            days: card.days.clamp(0, 127) as u32,
+            monthly: card.monthly.max(0) as usize,
+            end: card.end.max(0) as usize,
+            until: card.until.to_string(),
+            count: card.count.to_string(),
+        };
+        let start = shown_dates(start);
+        match editor::custom_rule_of(&fields, start, form.all_day, self.editor_zone()) {
+            Ok(rule) => {
+                // A rule that is one of the list's is chosen as that.
+                match editor::fixed_choice(&rule, start) {
+                    Some(choice) => {
+                        window.repeat = choice as i32;
+                        window.custom_rule = SharedString::new();
+                    }
+                    None => {
+                        window.repeat = editor::REPEAT_CUSTOM as i32;
+                        window.custom_rule = rule.into();
+                    }
+                }
+                self.update_repeat_labels(&ui, &window);
+                ui.set_editor(window);
+                ui.set_custom_visible(false);
+            }
+            Err(problem) => ui.set_custom_error(problem.into()),
+        }
     }
 
     fn start_edited(&self, before: EditorForm, date: &str, time: &str) -> EditorForm {
@@ -4103,6 +4204,14 @@ pub fn run(hidden: bool) -> Result<()> {
         }
     });
     ui.set_picker_days(ModelRc::from(view.picker_days.clone()));
+    ui.on_custom_open({
+        let view = view.clone();
+        move || view.open_custom_repeat()
+    });
+    ui.on_custom_done({
+        let view = view.clone();
+        move |card| view.custom_repeat_done(card)
+    });
     ui.on_picker_open({
         let view = view.clone();
         move |field| view.open_picker(field)

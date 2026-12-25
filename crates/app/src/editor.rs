@@ -9,7 +9,10 @@
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use gcal_core::recurrence::{remaining_series, shift_weekdays, split_dates};
-use gcal_core::repeat::{Repeat, day_name, nth_of_month, ordinal};
+use gcal_core::repeat::{
+    End, Freq, MAX_COUNT, MAX_INTERVAL, MonthlyBy, Repeat, day_name, monthly_choices, nth_of_month,
+    ordinal,
+};
 use gcal_core::text::plain_text;
 use gcal_core::{Event, EventTime};
 use serde_json::{Value, json};
@@ -193,6 +196,161 @@ pub fn custom_line(form: &Form, kept: &Kept, start: NaiveDate) -> Option<String>
         .find(|line| line.to_ascii_uppercase().starts_with("RRULE:"))
         .cloned()
         .or_else(|| (!kept.recurrence.is_empty()).then(String::new))
+}
+
+/// The rule the form stands for now, as one `RRULE:` line (the first, for an event
+/// with several); `None` when it does not repeat.
+pub fn rule_of_form(form: &Form, kept: &Kept, start: NaiveDate) -> Option<String> {
+    repeat_rules(form.repeat, start, kept, &form.custom_rule)
+        .into_iter()
+        .find(|line| line.to_ascii_uppercase().starts_with("RRULE:"))
+}
+
+/// The fixed choice of the list that `rule` is, for a start on `start`.
+pub fn fixed_choice(rule: &str, start: NaiveDate) -> Option<usize> {
+    (REPEAT_DAILY..REPEAT_CUSTOM)
+        .find(|choice| repeat_rules(*choice, start, &Kept::default(), "") == [rule])
+}
+
+/// The custom card's fields, as the window has them.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CustomFields {
+    pub interval: String,
+    /// 0 day, 1 week, 2 month, 3 year.
+    pub unit: usize,
+    /// Weekdays, one bit each from Monday (1) to Sunday (64).
+    pub days: u32,
+    /// Which of `monthly_choices(start)`.
+    pub monthly: usize,
+    /// 0 never, 1 on a date, 2 after a number of times.
+    pub end: usize,
+    pub until: String,
+    pub count: String,
+}
+
+/// The card's fields for `rule` (or, without one the card can show, as the web's card
+/// opens: every week on the start's weekday), for a start on `start`.
+pub fn custom_fields(rule: Option<&str>, start: NaiveDate, zone: Tz) -> CustomFields {
+    let repeat = rule
+        .and_then(|rule| Repeat::parse(rule, zone))
+        .unwrap_or_else(|| Repeat::default_for(start));
+    let bit = |day: chrono::Weekday| 1u32 << day.num_days_from_monday();
+    let weekdays = if repeat.weekdays.is_empty() {
+        vec![start.weekday()]
+    } else {
+        repeat.weekdays.clone()
+    };
+    let (end, until, count) = match repeat.end {
+        End::Never => (0, None, None),
+        End::Until(day) => (1, Some(day), None),
+        End::Count(count) => (2, None, Some(count)),
+    };
+    CustomFields {
+        interval: repeat.interval.to_string(),
+        unit: match repeat.freq {
+            Freq::Daily => 0,
+            Freq::Weekly => 1,
+            Freq::Monthly => 2,
+            Freq::Yearly => 3,
+        },
+        days: weekdays.into_iter().map(bit).sum(),
+        monthly: monthly_choices(start)
+            .iter()
+            .position(|by| *by == repeat.monthly)
+            .unwrap_or(0),
+        end,
+        // The web offers an end three months on, and thirteen times.
+        until: until
+            .unwrap_or_else(|| {
+                start
+                    .checked_add_months(chrono::Months::new(3))
+                    .unwrap_or(start)
+            })
+            .format("%Y-%m-%d")
+            .to_string(),
+        count: count.unwrap_or(13).to_string(),
+    }
+}
+
+/// The words of the monthly choices for a start on `start`: "Monthly on day 22",
+/// "Monthly on the fourth Tuesday".
+pub fn monthly_labels(start: NaiveDate) -> Vec<String> {
+    monthly_choices(start)
+        .into_iter()
+        .map(|by| match by {
+            MonthlyBy::Day => format!("Monthly on day {}", start.day()),
+            MonthlyBy::Weekday(n, day) => {
+                format!("Monthly on the {} {}", ordinal(n), day_name(day))
+            }
+        })
+        .collect()
+}
+
+/// The `RRULE:` line the card's fields make, or what is wrong with them, in a sentence.
+pub fn custom_rule_of(
+    fields: &CustomFields,
+    start: NaiveDate,
+    all_day: bool,
+    zone: Tz,
+) -> Result<String, String> {
+    let interval: u32 = fields
+        .interval
+        .trim()
+        .parse()
+        .ok()
+        .filter(|n| (1..=MAX_INTERVAL).contains(n))
+        .ok_or(format!("Repeat every: a number from 1 to {MAX_INTERVAL}."))?;
+    let freq = match fields.unit {
+        0 => Freq::Daily,
+        1 => Freq::Weekly,
+        2 => Freq::Monthly,
+        _ => Freq::Yearly,
+    };
+    let mut weekdays: Vec<chrono::Weekday> = (0..7)
+        .filter(|day| fields.days & (1 << day) != 0)
+        .filter_map(|day| chrono::Weekday::try_from(day as u8).ok())
+        .collect();
+    if freq == Freq::Weekly && weekdays.is_empty() {
+        weekdays.push(start.weekday());
+    }
+    if freq != Freq::Weekly {
+        weekdays.clear();
+    }
+    let monthly = monthly_choices(start)
+        .get(fields.monthly)
+        .copied()
+        .unwrap_or(MonthlyBy::Day);
+    let end = match fields.end {
+        0 => End::Never,
+        1 => {
+            let day = parse_date(&fields.until, "end")?;
+            if day < start {
+                return Err("It cannot end before it starts.".to_owned());
+            }
+            End::Until(day)
+        }
+        _ => End::Count(
+            fields
+                .count
+                .trim()
+                .parse()
+                .ok()
+                .filter(|n| (1..=MAX_COUNT).contains(n))
+                .ok_or(format!("After: a number from 1 to {MAX_COUNT}."))?,
+        ),
+    };
+    let repeat = Repeat {
+        freq,
+        interval,
+        weekdays,
+        monthly: if freq == Freq::Monthly {
+            monthly
+        } else {
+            MonthlyBy::Day
+        },
+        end,
+    };
+    Ok(repeat.to_rrule(all_day, zone))
 }
 
 /// The repeat list as the web words it for a start on `start`: "Weekly on Tuesday",
@@ -1163,6 +1321,76 @@ mod tests {
                 &plain
             ),
             json!({"location": null, "recurrence": []})
+        );
+    }
+
+    #[test]
+    fn the_custom_card_reads_and_makes_rules() {
+        let start: NaiveDate = "2026-12-22".parse().unwrap();
+        // Opened without a rule: every week on Tuesday, ending in three months or 13 times.
+        let fresh = custom_fields(None, start, zone());
+        assert_eq!((fresh.unit, fresh.days, fresh.end), (1, 2, 0));
+        assert_eq!(
+            (fresh.until.as_str(), fresh.count.as_str()),
+            ("2027-03-22", "13")
+        );
+        // Every 2 weeks on Monday and Thursday, 5 times, and back.
+        let fields = CustomFields {
+            interval: "2".into(),
+            days: 1 + 8,
+            end: 2,
+            count: "5".into(),
+            ..fresh.clone()
+        };
+        let rule = custom_rule_of(&fields, start, false, zone()).unwrap();
+        assert_eq!(rule, "RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,TH;COUNT=5");
+        assert_eq!(custom_fields(Some(&rule), start, zone()), fields);
+        // Monthly on the fourth Tuesday until a date.
+        let monthly = CustomFields {
+            unit: 2,
+            monthly: 1,
+            end: 1,
+            until: "2027-03-31".into(),
+            ..fresh.clone()
+        };
+        assert_eq!(
+            custom_rule_of(&monthly, start, true, zone()).unwrap(),
+            "RRULE:FREQ=MONTHLY;BYDAY=4TU;UNTIL=20270331"
+        );
+        assert_eq!(
+            monthly_labels(start),
+            ["Monthly on day 22", "Monthly on the fourth Tuesday"]
+        );
+        // Mistakes are said.
+        let wrong = |change: fn(&mut CustomFields)| {
+            let mut fields = fresh.clone();
+            change(&mut fields);
+            custom_rule_of(&fields, start, false, zone()).unwrap_err()
+        };
+        assert!(wrong(|f| f.interval = "0".into()).starts_with("Repeat every"));
+        assert!(wrong(|f| f.interval = "ten".into()).starts_with("Repeat every"));
+        assert!(
+            wrong(|f| {
+                f.end = 1;
+                f.until = "2026-01-01".into();
+            })
+            .contains("before it starts")
+        );
+        assert!(
+            wrong(|f| {
+                f.end = 2;
+                f.count = "0".into();
+            })
+            .starts_with("After")
+        );
+        // A rule that is one of the list's is recognised as that.
+        assert_eq!(
+            fixed_choice("RRULE:FREQ=WEEKLY;BYDAY=TU", start),
+            Some(REPEAT_WEEKLY)
+        );
+        assert_eq!(
+            fixed_choice("RRULE:FREQ=WEEKLY;BYDAY=TU;COUNT=3", start),
+            None
         );
     }
 
