@@ -211,3 +211,17 @@ Ours (v0.2.0, `time_choices` in `gui.rs`) starts a quarter after the start and s
 Say per item what was tested how: unit/mock tests, demo screenshots compared with the
 web, scripts against the test account, live D-Bus checks; and what was not (a real click
 on a notification, moves across accounts, which are not offered).
+
+## Outcome (2026-12-25)
+
+All three parts and the optional end-time list are done, each committed with its
+checks:
+- Custom repeat rules: `core/repeat.rs`; the list worded as the web's (monthly is now
+  the n-th weekday); the card; `ed.py` steps passed against Google. Google stores a
+  rule's parts in an order of its own, so rules are compared part by part.
+- Moving: `Edit::Move`, store and client calls, undo; `move.py` passed against Google.
+  Google gives a moved event a new version after answering the move; the undo
+  compares with the version the following sync brings.
+- Notification click: actions and the ActionInvoked signal; checked with a simulated
+  click, not a real one.
+- End-time list from the start, past midnight.
