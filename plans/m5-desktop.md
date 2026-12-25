@@ -22,7 +22,8 @@ close behaviour, start-at-login).
 
 ## Not done / not tried
 
-- Clicking a notification does not open the event (no action is offered).
+- Clicking a notification opens the event (branch `editor-completeness`), where the
+  notification service offers actions; checked with a simulated click (`gdbus emit`).
 - E-mail notifications are Google's; the app shows on-screen ones only.
 - The tray menu, closing the window through the window manager, and a real login were
   not driven by a script (the test server cannot); the tray's registration and the

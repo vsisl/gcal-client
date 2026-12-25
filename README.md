@@ -29,7 +29,7 @@ Homepage: <https://www.vaclavsisl.cz/projects/gcal-client>.
 |---|---|
 | Several Google accounts in one view, each calendar ticked on and off | ✅ |
 | Day, week, a few days, month, year and schedule views; go to a date | ✅ |
-| Create, edit, move, resize and delete events, with undo | ✅ |
+| Create, edit, move, resize and delete events, with undo; move them to another calendar of the account | ✅ |
 | Repeating events: change "this / this and following / all" | ✅ |
 | Guests: suggested from your contacts and your organisation's directory, shown with their pictures; optional guests | ✅ |
 | Answering invitations | ✅ |
@@ -38,11 +38,11 @@ Homepage: <https://www.vaclavsisl.cz/projects/gcal-client>.
 | Adding a colleague's or a public calendar to your list | ✅ |
 | Settings: theme, first day of the week, 12/24-hour clock (taken from your Google settings at first), secondary time zone, zoom | ✅ |
 | Works offline for viewing; syncs every five minutes and when the window comes to the front | ✅ |
-| Notifications on the desktop; tray icon, running in the background, starting at login | ✅ |
+| Notifications on the desktop (a click opens the event); tray icon, running in the background, starting at login | ✅ |
 | Picking dates and times from a small month and a list | ✅ |
 | Search | ✅ |
 | Creating, colouring, renaming and deleting your own calendars; exporting a calendar as .ics | ✅ |
-| Custom repeat rules | coming soon |
+| Custom repeat rules, as the web's "Custom recurrence" | ✅ |
 | Tasks, birthdays, out of office and other special entries | coming soon |
 | "Find a time" and rooms | coming soon |
 | Sharing calendars; importing .ics files | coming soon |
@@ -68,8 +68,8 @@ Homepage: <https://www.vaclavsisl.cz/projects/gcal-client>.
    itself), or make it executable and start it (with the name of the file you downloaded):
 
    ```sh
-   chmod +x gcal-client-0.2.0-x86_64.AppImage
-   ./gcal-client-0.2.0-x86_64.AppImage
+   chmod +x gcal-client-0.3.0-x86_64.AppImage
+   ./gcal-client-0.3.0-x86_64.AppImage
    ```
 
 It needs a 64-bit Linux desktop (Wayland or X11) with a keyring such as GNOME Keyring or

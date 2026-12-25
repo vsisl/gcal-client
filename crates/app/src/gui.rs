@@ -748,37 +748,54 @@ fn reminder_body(start: EventTime, end: EventTime, event: &Event, zone: Tz) -> S
     }
 }
 
-/// The times the editor's list offers, every quarter of an hour: (what goes into the
-/// field, what the list says). For an end on the start's day (`after` the start's hour
-/// and minute) the list starts a quarter after the start and says how long the event
-/// would be, as the web's does.
-fn time_choices(after: Option<(u32, u32)>, twelve_hour: bool) -> Vec<(String, String)> {
-    let from = after.map_or(0, |(hour, minute)| hour * 60 + minute + 15);
-    (from..24 * 60)
-        .step_by(15)
-        .map(|minutes| {
-            let (hour, minute) = (minutes / 60, minutes % 60);
-            let value = format!("{hour}:{minute:02}");
-            let shown = clock_text(hour, minute, twelve_hour);
-            let label = match after {
-                Some((h, m)) => {
-                    let length = minutes - (h * 60 + m);
-                    let length = if length < 60 {
-                        format!("{length} mins")
-                    } else if length == 60 {
-                        "1 hr".to_owned()
-                    } else if length % 60 == 0 {
-                        format!("{} hrs", length / 60)
-                    } else {
-                        format!("{} hrs", f64::from(length) / 60.0)
-                    };
-                    format!("{shown} ({length})")
-                }
-                None => shown,
+/// The times the editor's list offers, as minutes from the start of the start's day,
+/// with what the list says. A start (or an end on another day) gets every quarter of
+/// the day. An end on the start's day gets the web's list: from the start itself
+/// ("0 mins"), every quarter up to an hour, then every half hour on past midnight up
+/// to 23.5 hours, each with how long the event would be.
+fn time_choices(after: Option<(u32, u32)>, twelve_hour: bool) -> Vec<(u32, String)> {
+    let shown = |minutes: u32| {
+        let minutes = minutes % (24 * 60);
+        clock_text(minutes / 60, minutes % 60, twelve_hour)
+    };
+    let Some((hour, minute)) = after else {
+        return (0..24 * 60).step_by(15).map(|m| (m, shown(m))).collect();
+    };
+    let start = hour * 60 + minute;
+    let lengths = (0..60).step_by(15).chain((60..=23 * 60 + 30).step_by(30));
+    lengths
+        .map(|length| {
+            let words = match length {
+                0..60 => format!("{length} mins"),
+                60 => "1 hr".to_owned(),
+                _ if length % 60 == 0 => format!("{} hrs", length / 60),
+                _ => format!("{} hrs", f64::from(length) / 60.0),
             };
-            (value, label)
+            (
+                start + length,
+                format!("{} ({words})", shown(start + length)),
+            )
         })
         .collect()
+}
+
+/// The start, as hour and minute, from which the end-time list counts lengths (the
+/// web's list, on into the next day), when the event is shorter than a day; `None`
+/// otherwise, when picking from such a list could shorten it to its first day.
+fn lengths_from(
+    start_date: &str,
+    start_time: &str,
+    end_date: &str,
+    end_time: &str,
+) -> Option<(u32, u32)> {
+    let date = |text: &str| NaiveDate::parse_from_str(text.trim(), "%Y-%m-%d").ok();
+    let time = |text: &str| chrono::NaiveTime::parse_from_str(text.trim(), "%H:%M").ok();
+    let start = date(start_date)?.and_time(time(start_time)?);
+    let end = date(end_date)?.and_time(time(end_time)?);
+    let length = (end - start).num_minutes();
+    (0..24 * 60)
+        .contains(&length)
+        .then(|| (start.hour(), start.minute()))
 }
 
 /// A file name from a calendar's name, which may come from anyone: no folders, no
@@ -1054,6 +1071,13 @@ fn can_move(event: &Event, calendar: &CalendarListEntry) -> bool {
         && (event.attendees.is_empty() || event.has_guests_to_notify())
 }
 
+/// Whether the editor may offer to put `event` into another calendar of its account:
+/// an event Google lets move ("default" ones), in a calendar this account writes to,
+/// organised by the account itself (a move makes the new calendar its organiser).
+fn can_change_calendar(event: &Event, calendar: &CalendarListEntry) -> bool {
+    can_move(event, calendar) && event.organizer.as_ref().is_none_or(|o| o.is_self)
+}
+
 /// An instant moved by whole days and minutes on the local clock, so that a move across
 /// a change of the clocks keeps the time of day.
 fn shift(instant: DateTime<Utc>, days: i64, minutes: i64, zone: Tz) -> DateTime<Utc> {
@@ -1263,6 +1287,8 @@ struct Saved {
     /// The event and its series as they were when the editor opened.
     own: Option<serde_json::Value>,
     series: Option<serde_json::Value>,
+    /// Another calendar of the account chosen for the event: it moves there.
+    destination: Option<String>,
 }
 
 fn to_window(form: &Form) -> EditorForm {
@@ -1274,6 +1300,7 @@ fn to_window(form: &Form) -> EditorForm {
         start_time: form.start_time.as_str().into(),
         end_time: form.end_time.as_str().into(),
         repeat: form.repeat as i32,
+        custom_rule: form.custom_rule.as_str().into(),
         location: form.location.as_str().into(),
         description: form.description.as_str().into(),
         color: form.color as i32,
@@ -1296,6 +1323,7 @@ fn from_window(form: &EditorForm) -> Form {
         start_time: form.start_time.to_string(),
         end_time: form.end_time.to_string(),
         repeat: form.repeat.max(0) as usize,
+        custom_rule: form.custom_rule.to_string(),
         location: form.location.to_string(),
         description: form.description.to_string(),
         color: form.color.max(0) as usize,
@@ -1461,6 +1489,78 @@ enum UndoKind {
     /// Give one occurrence of a series these fields back; which event that is, the
     /// worker tells once it has changed or deleted it.
     Occurrence(serde_json::Value),
+    /// Move an event back to the calendar it came from, then give it these fields back
+    /// (an empty object for none), if it still has those the move gave it (`expected`).
+    /// The undo's own calendar is where it went.
+    Move {
+        event_id: String,
+        back_to: String,
+        changes: serde_json::Value,
+        expected: serde_json::Value,
+    },
+}
+
+const WHOLE_SERIES_ONLY: &str =
+    "Only a whole event or series can go to another calendar: choose \"All events\".";
+
+/// The change and its undo, for an editor change that also puts the event into
+/// `destination`: a move, with the field changes made first. Only a whole event or
+/// series can move, so a change to one occurrence or to "this and following" is
+/// refused in a sentence.
+fn with_move(
+    planned: Option<(Edit, Option<UndoKind>)>,
+    target: &Target,
+    series_etag: Option<String>,
+    destination: &str,
+) -> Result<(Edit, Option<UndoKind>), String> {
+    let (event_id, etag, changes, undo) = match planned {
+        // Only the calendar changed. A series is moved under its own version, which
+        // the cache must have.
+        None => match &target.occurrence {
+            Some(occurrence) => match series_etag {
+                Some(etag) => (occurrence.series_id.clone(), Some(etag), None, None),
+                None => {
+                    return Err(
+                        "The series is not in this computer's copy yet: choose Refresh and try again."
+                            .to_owned(),
+                    );
+                }
+            },
+            None => (target.event_id.clone(), target.etag.clone(), None, None),
+        },
+        Some((
+            Edit::Event {
+                event_id,
+                etag,
+                changes,
+            },
+            undo,
+        )) => (event_id, etag, Some(changes), undo),
+        Some(_) => return Err(WHOLE_SERIES_ONLY.to_owned()),
+    };
+    if etag.is_none() {
+        return Err("The event's version is not known: choose Refresh and try again.".to_owned());
+    }
+    let back = match undo {
+        Some(UndoKind::Patch { changes, .. }) => changes,
+        _ => serde_json::json!({}),
+    };
+    Ok((
+        Edit::Move {
+            event_id: event_id.clone(),
+            etag,
+            expected: None,
+            destination: destination.to_owned(),
+            changes: changes.clone(),
+            changes_first: true,
+        },
+        Some(UndoKind::Move {
+            event_id,
+            back_to: target.calendar_id.clone(),
+            changes: back,
+            expected: changes.unwrap_or_else(|| serde_json::json!({})),
+        }),
+    ))
 }
 
 /// A new event being typed in.
@@ -1523,6 +1623,9 @@ struct Upcoming {
     at: DateTime<Utc>,
     /// Which notification of which occurrence of which event it is, to show it once.
     key: String,
+    /// The occurrence it is for, to open when the notification is clicked
+    /// (`OpenEvent::encode`).
+    open: String,
     title: String,
     body: String,
 }
@@ -1539,6 +1642,55 @@ struct Reminders {
     built: Option<DateTime<Utc>>,
     /// Sorted by time.
     upcoming: Vec<Upcoming>,
+}
+
+/// An occurrence a notification is for, passed through the worker as text and back
+/// when the notification is clicked.
+#[derive(Debug, Clone, PartialEq)]
+struct OpenEvent {
+    account: AccountId,
+    calendar_id: String,
+    /// The event's id, or its series' for an occurrence not changed on its own.
+    event_id: String,
+    /// When the occurrence starts (`EventTime::timestamp`).
+    start: i64,
+    /// The day it is on, on the computer's clock.
+    day: NaiveDate,
+}
+
+impl OpenEvent {
+    fn encode(&self) -> String {
+        format!(
+            "{}\t{}\t{}\t{}\t{}",
+            self.account, self.calendar_id, self.event_id, self.start, self.day
+        )
+    }
+
+    fn decode(text: &str) -> Option<OpenEvent> {
+        let mut parts = text.split('\t');
+        Some(OpenEvent {
+            account: parts.next()?.parse().ok()?,
+            calendar_id: parts.next()?.to_owned(),
+            event_id: parts.next()?.to_owned(),
+            start: parts.next()?.parse().ok()?,
+            day: parts.next()?.parse().ok()?,
+        })
+    }
+}
+
+/// The instance on screen that `open` stands for: by account, calendar, event (or
+/// the series an unchanged occurrence belongs to) and start.
+fn find_instance(targets: &[Target], open: &OpenEvent) -> Option<usize> {
+    targets.iter().position(|t| {
+        let event = t.event_id == open.event_id
+            || t.occurrence
+                .as_ref()
+                .is_some_and(|o| o.series_id == open.event_id);
+        t.account == open.account
+            && t.calendar_id == open.calendar_id
+            && event
+            && t.start.timestamp() == open.start
+    })
 }
 
 /// A notification is shown only while it is current: after the computer slept for
@@ -1592,11 +1744,16 @@ struct View {
     /// The editor's small month: a day of the month it shows. And the times its list
     /// offers, as they go into the field.
     picker_month: Cell<NaiveDate>,
-    picker_times: RefCell<Vec<String>>,
+    picker_times: RefCell<Vec<u32>>,
+    /// Whether the open list of times counts from the start (an end's lengths).
+    picker_from_start: Cell<bool>,
     picker_days: Rc<VecModel<MiniDay>>,
     /// The date of each of `picker_days`, as drawn: what a click picks, whatever
     /// changed in the settings since.
     picker_dates: RefCell<Vec<NaiveDate>>,
+    /// The calendars the editor offers an existing event, by id (the account's own
+    /// that it can go to); empty when it cannot change calendar.
+    editor_move_calendars: RefCell<Vec<String>>,
     /// The first row of the schedule's list on or after today.
     schedule_today_row: Cell<i32>,
     /// The notifications to show while the app runs (see `rebuild_reminders`).
@@ -2287,6 +2444,37 @@ impl View {
         ui.set_zone_label(zone_abbreviation(day, self.zone).into());
     }
 
+    /// A notification was clicked: the window comes forward on the occurrence's day
+    /// with its details open.
+    fn open_from_notification(&self, text: &str) {
+        let (Some(ui), Some(open)) = (self.ui.upgrade(), OpenEvent::decode(text)) else {
+            return;
+        };
+        let _ = ui.show();
+        // Cards over the calendar would hide the details.
+        ui.set_settings_visible(false);
+        ui.set_options_visible(false);
+        // The year shows no events: the day does.
+        if self.span.get() == Span::Year {
+            self.set_span(Span::Day);
+        }
+        self.show(open.day);
+        let found = find_instance(&self.targets.borrow(), &open);
+        if found.is_none() {
+            // Notifications come from every calendar, shown or not.
+            ui.set_notice(
+                "This event is in a calendar that is not shown. Tick the calendar in the \
+                 list on the left to see it."
+                    .into(),
+            );
+        }
+        if let Some(index) = found {
+            let window = ui.window();
+            let width = window.size().to_logical(window.scale_factor()).width;
+            ui.invoke_show_detail(index as i32, width / 2.0 - 200.0, 120.0);
+        }
+    }
+
     /// Opens the editor's small month (field 1: start date, 2: end date) or its list of
     /// times (3: start, 4: end), from what the field holds.
     fn open_picker(&self, field: i32) {
@@ -2310,10 +2498,21 @@ impl View {
                         .ok()
                         .map(|t| (t.hour(), t.minute()))
                 };
-                // An end on the start's day lists the times after the start.
-                let after = (field == 4 && date_of(&form.start_date) == date_of(&form.end_date))
-                    .then(|| time_of(&form.start_time))
-                    .flatten();
+                let days = match (date_of(&form.start_date), date_of(&form.end_date)) {
+                    (Some(start), Some(end)) => Some((end - start).num_days()),
+                    _ => None,
+                };
+                let after = if field == 4 {
+                    lengths_from(
+                        &form.start_date,
+                        &form.start_time,
+                        &form.end_date,
+                        &form.end_time,
+                    )
+                } else {
+                    None
+                };
+                self.picker_from_start.set(after.is_some());
                 let choices = time_choices(after, prefs().twelve_hour);
                 let labels: Vec<SharedString> =
                     choices.iter().map(|(_, label)| label.into()).collect();
@@ -2326,11 +2525,17 @@ impl View {
                 } else {
                     &form.end_time
                 };
+                let later = if after.is_some() {
+                    days.unwrap_or(0) as u32
+                } else {
+                    0
+                };
+                let current = time_of(current).map(|(h, m)| later * 24 * 60 + h * 60 + m);
                 let at = self
                     .picker_times
                     .borrow()
                     .iter()
-                    .position(|value| value == current.trim())
+                    .position(|value| Some(*value) == current)
                     .unwrap_or(0);
                 ui.set_picker_time_row(at as i32);
             }
@@ -2374,7 +2579,23 @@ impl View {
                 None => return,
             },
             _ => match self.picker_times.borrow().get(index.max(0) as usize) {
-                Some(value) => value.into(),
+                Some(&minutes) => {
+                    // In the list of lengths the end's day follows: past midnight, the
+                    // next day.
+                    let later = i64::from(minutes / (24 * 60));
+                    if field == 4
+                        && self.picker_from_start.get()
+                        && let Ok(start) =
+                            NaiveDate::parse_from_str(form.start_date.trim(), "%Y-%m-%d")
+                    {
+                        form.end_date = (start + Duration::days(later))
+                            .format("%Y-%m-%d")
+                            .to_string()
+                            .into();
+                    }
+                    let minutes = minutes % (24 * 60);
+                    format!("{}:{:02}", minutes / 60, minutes % 60).into()
+                }
                 None => return,
             },
         };
@@ -2492,9 +2713,21 @@ impl View {
                     at.timestamp()
                 );
                 if reminder_wanted(&reminders, &key, at, now) {
+                    let day = match instance.start {
+                        EventTime::AllDay(day) => day,
+                        EventTime::Timed(start) => start.with_timezone(&self.zone).date_naive(),
+                    };
+                    let open = OpenEvent {
+                        account: calendar.account_id,
+                        calendar_id: calendar.entry.id.clone(),
+                        event_id: instance.event.id.clone(),
+                        start: instance.start.timestamp(),
+                        day,
+                    };
                     upcoming.push(Upcoming {
                         at,
                         key,
+                        open: open.encode(),
                         title: instance
                             .event
                             .summary
@@ -2533,6 +2766,7 @@ impl View {
             let _ = self.commands.send(Command::Notify {
                 title: reminder.title,
                 body: reminder.body,
+                open: reminder.open,
             });
         }
     }
@@ -2837,6 +3071,36 @@ impl View {
         });
     }
 
+    /// Sends a move, from the calendar the event is in. Its undo is made in the one it
+    /// goes to.
+    fn send_move(
+        &self,
+        target: &Target,
+        destination: &str,
+        edit: Edit,
+        undo: Option<UndoKind>,
+        notify: bool,
+    ) {
+        self.pending.borrow_mut().push_back(Pending {
+            undo: undo.map(|kind| Undo {
+                account: target.account,
+                calendar_id: destination.to_owned(),
+                kind,
+                etag: None,
+            }),
+            retry: None,
+        });
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_toast(SharedString::new());
+        }
+        let _ = self.commands.send(Command::EditEvent {
+            account: target.account,
+            calendar_id: target.calendar_id.clone(),
+            edit,
+            notify,
+        });
+    }
+
     /// The cached resources of an event and of the series it belongs to, if any.
     fn resources(
         &self,
@@ -2880,6 +3144,7 @@ impl View {
         let calendar_color = self.calendar_color(&target);
         ui.set_editor_new(false);
         ui.set_editor_calendar_name(detail.map(|d| d.calendar).unwrap_or_default());
+        self.offer_calendars(&ui, &target, &resource);
         kept.own_email = self
             .loaded
             .borrow()
@@ -2893,6 +3158,41 @@ impl View {
             editing.own = own;
             editing.series = series;
         }
+    }
+
+    /// For an event that can go to another calendar of its account, the editor's
+    /// calendar becomes a choice of those, the event's own chosen.
+    fn offer_calendars(&self, ui: &AppWindow, target: &Target, resource: &serde_json::Value) {
+        let loaded = self.loaded.borrow();
+        let event: Option<Event> = serde_json::from_value(resource.clone()).ok();
+        let own = loaded
+            .calendars
+            .iter()
+            .find(|c| c.account_id == target.account && c.entry.id == target.calendar_id);
+        let movable = matches!((&event, own), (Some(event), Some(own)) if can_change_calendar(event, &own.entry));
+        let choices: Vec<&StoredCalendar> = loaded
+            .calendars
+            .iter()
+            .filter(|c| c.account_id == target.account && c.entry.is_writable())
+            .collect();
+        if !movable || choices.len() < 2 {
+            self.editor_move_calendars.replace(Vec::new());
+            ui.set_editor_can_move(false);
+            return;
+        }
+        let labels: Vec<SharedString> = choices
+            .iter()
+            .map(|c| c.entry.display_name().into())
+            .collect();
+        let current = choices
+            .iter()
+            .position(|c| c.entry.id == target.calendar_id)
+            .unwrap_or(0);
+        self.editor_move_calendars
+            .replace(choices.iter().map(|c| c.entry.id.clone()).collect());
+        ui.set_editor_calendars(ModelRc::from(Rc::new(VecModel::from(labels))));
+        ui.set_draft_calendar(current as i32);
+        ui.set_editor_can_move(true);
     }
 
     fn calendar_color(&self, target: &Target) -> Color {
@@ -2920,27 +3220,48 @@ impl View {
                 ui.set_draft_calendar(new.calendar as i32);
                 self.show_editor(&ui, new.form, Kept::default(), None, color);
             }
-            Some(Asked::Form(saved)) => {
-                let Saved {
-                    target,
-                    form,
-                    opened,
-                    kept,
-                    own,
-                    series,
-                    ..
-                } = *saved;
-                let color = self.calendar_color(&target);
-                ui.set_editor_new(false);
-                self.show_editor(&ui, form, kept, Some(target), color);
-                // Still a change to the event as it was first opened.
-                if let Some(editing) = self.editing.borrow_mut().as_mut() {
-                    editing.opened = opened;
-                    editing.own = own;
-                    editing.series = series;
-                }
-            }
+            Some(Asked::Form(saved)) => self.reopen_editor(&ui, *saved),
             Some(Asked::Drag(_) | Asked::Answer(..)) | None => {}
+        }
+    }
+
+    /// Brings the editor back with what was saved from it, the calendar chosen too.
+    fn reopen_editor(&self, ui: &AppWindow, saved: Saved) {
+        let Saved {
+            target,
+            form,
+            opened,
+            kept,
+            own,
+            series,
+            destination,
+            ..
+        } = saved;
+        let color = self.calendar_color(&target);
+        ui.set_editor_new(false);
+        let changed = target.occurrence.as_ref().is_none_or(|o| o.changed);
+        if let Some(resource) = if changed {
+            own.as_ref()
+        } else {
+            series.as_ref()
+        } {
+            self.offer_calendars(ui, &target, resource);
+        }
+        let chosen = destination.and_then(|destination| {
+            self.editor_move_calendars
+                .borrow()
+                .iter()
+                .position(|id| *id == destination)
+        });
+        self.show_editor(ui, form, kept, Some(target), color);
+        if let Some(chosen) = chosen {
+            ui.set_draft_calendar(chosen as i32);
+        }
+        // Still a change to the event as it was first opened.
+        if let Some(editing) = self.editing.borrow_mut().as_mut() {
+            editing.opened = opened;
+            editing.own = own;
+            editing.series = series;
         }
     }
 
@@ -2996,11 +3317,11 @@ impl View {
         calendar_color: Color,
     ) {
         ui.set_picker(0);
+        ui.set_custom_visible(false);
         let colors: Vec<Color> = std::iter::once(calendar_color)
             .chain(EVENT_COLORS.iter().map(|(_, value)| rgb(*value)))
             .collect();
         ui.set_editor_colors(ModelRc::from(Rc::new(VecModel::from(colors))));
-        ui.set_editor_custom_repeat(form.repeat == editor::REPEAT_CUSTOM);
         ui.set_editor_usual_notices(form.usual_notifications);
         self.editor_notices.set_vec(
             form.notifications
@@ -3060,6 +3381,7 @@ impl View {
             own: None,
             series: None,
         }));
+        self.update_repeat_labels(ui, &ui.get_editor());
         ui.set_detail_visible(false);
         ui.set_editor_visible(true);
     }
@@ -3206,6 +3528,149 @@ impl View {
     /// The editor's form after its start was typed into: the end moves along, so that
     /// the event stays as long as it was (as the web does). `before` is the form as it
     /// was; while the new start cannot be read (half typed), the end stays.
+    /// The repeat list, worded for the form's start date as the web words it, with the
+    /// custom rule (made in the card, or the event's own) when there is one.
+    fn update_repeat_labels(&self, ui: &AppWindow, window: &EditorForm) {
+        let form = from_window(window);
+        let Ok(start) = NaiveDate::parse_from_str(form.start_date.trim(), "%Y-%m-%d") else {
+            return;
+        };
+        let kept = self
+            .editing
+            .borrow()
+            .as_ref()
+            .map(|editing| editing.kept.clone())
+            .unwrap_or_default();
+        let custom = editor::custom_line(&form, &kept, start);
+        let labels: Vec<SharedString> =
+            editor::repeat_labels(shown_dates(start), custom.as_deref(), self.zone)
+                .into_iter()
+                .chain(std::iter::once("Custom...".to_owned()))
+                .map(SharedString::from)
+                .collect();
+        ui.set_editor_repeat_labels(ModelRc::from(Rc::new(VecModel::from(labels))));
+    }
+
+    /// The event's zone for writing its rule (`UNTIL`), else the computer's.
+    fn editor_zone(&self) -> Tz {
+        self.editing
+            .borrow()
+            .as_ref()
+            .and_then(|editing| editing.kept.start_zone.as_deref()?.parse().ok())
+            .unwrap_or(self.zone)
+    }
+
+    /// Opens the custom repeat card with the form's rule, or as the web's opens.
+    fn open_custom_repeat(&self) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let form = from_window(&ui.get_editor());
+        let Ok(start) = NaiveDate::parse_from_str(form.start_date.trim(), "%Y-%m-%d") else {
+            return ui.set_editor_error("The start date should look like 2026-11-17.".into());
+        };
+        let start = shown_dates(start);
+        let kept = self
+            .editing
+            .borrow()
+            .as_ref()
+            .map(|editing| editing.kept.clone())
+            .unwrap_or_default();
+        let rule = editor::rule_of_form(&form, &kept, start);
+        let fields = editor::custom_fields(rule.as_deref(), start, self.editor_zone());
+        ui.set_custom(CustomRepeat {
+            interval: fields.interval.into(),
+            unit: fields.unit as i32,
+            days: fields.days as i32,
+            monthly: fields.monthly as i32,
+            end: fields.end as i32,
+            until: fields.until.into(),
+            count: fields.count.into(),
+        });
+        let labels: Vec<SharedString> = editor::monthly_labels(start)
+            .into_iter()
+            .map(SharedString::from)
+            .collect();
+        ui.set_custom_monthly_labels(ModelRc::from(Rc::new(VecModel::from(labels))));
+        // The toggles in the week's order, from the day the settings say.
+        let first = prefs().week_start;
+        let days: Vec<_> = (0..7)
+            .map(|position| {
+                let day = (first + position) % 7;
+                let name = gcal_core::repeat::day_name(
+                    chrono::Weekday::try_from(day as u8).unwrap_or(chrono::Weekday::Mon),
+                );
+                // Slint orders the fields by name: bit, letter, name.
+                (
+                    1 << day,
+                    SharedString::from(name.chars().next().map(String::from).unwrap_or_default()),
+                    SharedString::from(name),
+                )
+            })
+            .collect();
+        ui.set_custom_weekdays(ModelRc::from(Rc::new(VecModel::from(days))));
+        ui.set_custom_error(SharedString::new());
+        ui.set_custom_visible(true);
+    }
+
+    /// The custom card's Done: the rule goes into the form, or what is wrong is said.
+    fn custom_repeat_done(&self, card: CustomRepeat) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let mut window = ui.get_editor();
+        let form = from_window(&window);
+        let Ok(start) = NaiveDate::parse_from_str(form.start_date.trim(), "%Y-%m-%d") else {
+            return ui.set_custom_error("The start date should look like 2026-11-17.".into());
+        };
+        let fields = editor::CustomFields {
+            interval: card.interval.to_string(),
+            unit: card.unit.max(0) as usize,
+            days: card.days.clamp(0, 127) as u32,
+            monthly: card.monthly.max(0) as usize,
+            end: card.end.max(0) as usize,
+            until: card.until.to_string(),
+            count: card.count.to_string(),
+        };
+        let start = shown_dates(start);
+        let kept = self
+            .editing
+            .borrow()
+            .as_ref()
+            .map(|editing| editing.kept.clone())
+            .unwrap_or_default();
+        // What the card was opened with: its week's first day and exact end go on.
+        let previous = editor::rule_of_form(&form, &kept, start);
+        let rule = editor::custom_rule_of(
+            &fields,
+            start,
+            form.all_day,
+            self.editor_zone(),
+            previous.as_deref(),
+        );
+        match rule {
+            Ok(rule) => {
+                // A rule that is one of the list's is chosen as that, unless the series
+                // has left-out or extra dates, which a choice of the list drops.
+                let fixed = if editor::has_extra_dates(&kept) {
+                    None
+                } else {
+                    editor::fixed_choice(&rule, start)
+                };
+                match fixed {
+                    Some(choice) => {
+                        window.repeat = choice as i32;
+                        window.custom_rule = SharedString::new();
+                    }
+                    None => {
+                        window.repeat = editor::REPEAT_CUSTOM as i32;
+                        window.custom_rule = rule.into();
+                    }
+                }
+                self.update_repeat_labels(&ui, &window);
+                ui.set_editor(window);
+                ui.set_custom_visible(false);
+            }
+            Err(problem) => ui.set_custom_error(problem.into()),
+        }
+    }
+
     fn start_edited(&self, before: EditorForm, date: &str, time: &str) -> EditorForm {
         let mut form = before;
         form.start_date = date.into();
@@ -3217,6 +3682,9 @@ impl View {
         {
             form.end_date = end_date.into();
             form.end_time = end_time.into();
+        }
+        if let Some(ui) = self.ui.upgrade() {
+            self.update_repeat_labels(&ui, &form);
         }
         form
     }
@@ -3391,8 +3859,13 @@ impl View {
             Err(problem) => return ui.set_editor_error(problem.into()),
         };
         let changes = editor::diff(&before, &after);
+        let destination = ui
+            .get_editor_can_move()
+            .then(|| self.editor_move_calendars.borrow().get(calendar).cloned())
+            .flatten()
+            .filter(|chosen| *chosen != target.calendar_id);
         self.close_editor(&ui);
-        if changes.as_object().is_none_or(|changes| changes.is_empty()) {
+        if changes.as_object().is_none_or(|changes| changes.is_empty()) && destination.is_none() {
             return;
         }
         let saved = Saved {
@@ -3405,6 +3878,7 @@ impl View {
             after,
             own: editing.own,
             series: editing.series,
+            destination,
         };
         // Guests are asked about when the event has some, or gets its first ones now.
         let repeating = saved.target.occurrence.is_some();
@@ -3431,6 +3905,31 @@ impl View {
             saved.series.clone(),
             self.zone,
         ) {
+            Ok(planned) if saved.destination.is_some() => {
+                let destination = saved.destination.clone().unwrap_or_default();
+                let series_etag = saved
+                    .series
+                    .as_ref()
+                    .and_then(|series| series["etag"].as_str().map(str::to_owned));
+                // Only a whole series moves, never one occurrence or a part.
+                let moved = if saved.target.occurrence.is_some() && scope != Scope::All {
+                    Err(WHOLE_SERIES_ONLY.to_owned())
+                } else {
+                    with_move(planned, &saved.target, series_etag, &destination)
+                };
+                match moved {
+                    Ok((edit, undo)) => {
+                        self.send_move(&saved.target, &destination, edit, undo, notify)
+                    }
+                    // Said, and the editor comes back with what was typed.
+                    Err(problem) => {
+                        if let Some(ui) = self.ui.upgrade() {
+                            self.reopen_editor(&ui, saved);
+                            ui.set_notice(problem.into());
+                        }
+                    }
+                }
+            }
             Ok(Some((edit, undo))) => self.send_edit(&saved.target, edit, undo, notify),
             Ok(None) => {}
             Err(problem) => {
@@ -3756,6 +4255,36 @@ impl View {
         else {
             return;
         };
+        if let UndoKind::Move {
+            event_id,
+            back_to,
+            changes,
+            expected,
+        } = kind
+        {
+            // Answered like any change: it takes its place in the queue, without an
+            // undo of its own.
+            self.pending.borrow_mut().push_back(Pending {
+                undo: None,
+                retry: None,
+            });
+            let _ = self.commands.send(Command::EditEvent {
+                account,
+                calendar_id,
+                // The fields the move gave it, not a version: a sync gives a moved
+                // event a new version without any change.
+                edit: Edit::Move {
+                    event_id,
+                    etag: None,
+                    expected: Some(expected),
+                    destination: back_to,
+                    changes: Some(changes),
+                    changes_first: false,
+                },
+                notify: false,
+            });
+            return;
+        }
         let _ = self.commands.send(match kind {
             UndoKind::Recreate(resource) => Command::RestoreEvent {
                 account,
@@ -3777,6 +4306,7 @@ impl View {
             },
             // The worker has not said which occurrence it was.
             UndoKind::Occurrence(_) => return,
+            UndoKind::Move { .. } => return,
         });
     }
 
@@ -3826,8 +4356,10 @@ pub fn run(hidden: bool) -> Result<()> {
         schedule_pages: Cell::new(0),
         search: RefCell::default(),
         schedule_today_row: Cell::new(0),
+        editor_move_calendars: RefCell::default(),
         picker_month: Cell::new(Utc::now().with_timezone(&zone).date_naive()),
         picker_times: RefCell::default(),
+        picker_from_start: Cell::new(false),
         picker_days: Rc::default(),
         picker_dates: RefCell::default(),
         reminders: RefCell::new(Reminders {
@@ -4076,6 +4608,18 @@ pub fn run(hidden: bool) -> Result<()> {
         }
     });
     ui.set_picker_days(ModelRc::from(view.picker_days.clone()));
+    ui.on_open_from_notification({
+        let view = view.clone();
+        move |text| view.open_from_notification(&text)
+    });
+    ui.on_custom_open({
+        let view = view.clone();
+        move || view.open_custom_repeat()
+    });
+    ui.on_custom_done({
+        let view = view.clone();
+        move |card| view.custom_repeat_done(card)
+    });
     ui.on_picker_open({
         let view = view.clone();
         move |field| view.open_picker(field)
@@ -4773,6 +5317,135 @@ mod tests {
     }
 
     #[test]
+    fn a_clicked_notification_finds_its_occurrence() {
+        let at = |text: &str| EventTime::Timed(text.parse().unwrap());
+        let target = |event_id: &str, series: Option<&str>, start: &str| Target {
+            account: 1,
+            calendar_id: "c".into(),
+            event_id: event_id.into(),
+            etag: None,
+            occurrence: series.map(|s| Occurrence {
+                series_id: s.into(),
+                original_start: at(start),
+                changed: false,
+            }),
+            movable: true,
+            guests: false,
+            can_answer: false,
+            start: at(start),
+            end: at(start),
+        };
+        let targets = [
+            target("x", None, "2026-12-22T08:00:00Z"),
+            target("s_20261222", Some("s"), "2026-12-22T09:00:00Z"),
+            target("s_20261223", Some("s"), "2026-12-23T09:00:00Z"),
+        ];
+        let open = OpenEvent {
+            account: 1,
+            calendar_id: "c".into(),
+            event_id: "s".into(),
+            start: at("2026-12-23T09:00:00Z").timestamp(),
+            day: "2026-12-23".parse().unwrap(),
+        };
+        assert_eq!(OpenEvent::decode(&open.encode()), Some(open.clone()));
+        assert_eq!(find_instance(&targets, &open), Some(2));
+        let elsewhere = OpenEvent {
+            calendar_id: "other".into(),
+            ..open.clone()
+        };
+        assert_eq!(find_instance(&targets, &elsewhere), None);
+        assert_eq!(OpenEvent::decode("1\tc"), None);
+    }
+
+    #[test]
+    fn a_move_carries_the_changes_and_is_undone_by_moving_back() {
+        let at = |text: &str| EventTime::Timed(text.parse().unwrap());
+        let plain = Target {
+            account: 1,
+            calendar_id: "work".into(),
+            event_id: "e".into(),
+            etag: Some("\"1\"".into()),
+            occurrence: None,
+            movable: true,
+            guests: false,
+            can_answer: false,
+            start: at("2026-12-22T09:00:00Z"),
+            end: at("2026-12-22T10:00:00Z"),
+        };
+        // Only the calendar changed: a bare move, undone by moving back.
+        let (edit, undo) = with_move(None, &plain, None, "home").unwrap();
+        assert_eq!(
+            edit,
+            Edit::Move {
+                event_id: "e".into(),
+                etag: Some("\"1\"".into()),
+                expected: None,
+                destination: "home".into(),
+                changes: None,
+                changes_first: true,
+            }
+        );
+        assert_eq!(
+            undo,
+            Some(UndoKind::Move {
+                event_id: "e".into(),
+                back_to: "work".into(),
+                changes: serde_json::json!({}),
+                expected: serde_json::json!({}),
+            })
+        );
+        // A series moved alone needs its version.
+        let occurrence = Target {
+            occurrence: Some(Occurrence {
+                series_id: "s".into(),
+                original_start: at("2026-12-22T09:00:00Z"),
+                changed: true,
+            }),
+            ..plain.clone()
+        };
+        assert!(with_move(None, &occurrence, None, "home").is_err());
+        let (edit, _) = with_move(None, &occurrence, Some("\"7\"".into()), "home").unwrap();
+        assert!(
+            matches!(edit, Edit::Move { ref event_id, ref etag, .. } if event_id == "s" && etag.as_deref() == Some("\"7\""))
+        );
+        // With a new title: changed first, and given back on undo.
+        let planned = Some((
+            Edit::Event {
+                event_id: "e".into(),
+                etag: Some("\"1\"".into()),
+                changes: serde_json::json!({"summary": "New"}),
+            },
+            Some(UndoKind::Patch {
+                event_id: "e".into(),
+                changes: serde_json::json!({"summary": "Old"}),
+            }),
+        ));
+        let (edit, undo) = with_move(planned, &plain, None, "home").unwrap();
+        assert!(matches!(edit, Edit::Move { changes: Some(ref c), .. } if c["summary"] == "New"));
+        // The undo gives the old title back only if the event still has the new one.
+        assert!(
+            matches!(undo, Some(UndoKind::Move { ref changes, ref expected, .. })
+            if changes["summary"] == "Old" && expected["summary"] == "New")
+        );
+        // One occurrence cannot move alone.
+        let one = Some((
+            Edit::Occurrence {
+                series_id: "s".into(),
+                original_start: at("2026-12-22T09:00:00Z"),
+                known_id: None,
+                etag: None,
+                changes: serde_json::json!({}),
+                expected: None,
+            },
+            None,
+        ));
+        assert_eq!(
+            with_move(one, &plain, None, "home").unwrap_err(),
+            WHOLE_SERIES_ONLY
+        );
+    }
+
+    #[test]
     fn a_search_over_years_finds_todays_occurrence_of_an_hourly_series() {
         let at = |text: &str| text.parse::<DateTime<Utc>>().unwrap();
         let hourly = Event {
@@ -4813,6 +5486,7 @@ mod tests {
         let upcoming = |time: &str, title: &str| Upcoming {
             at: at(time),
             key: title.into(),
+            open: String::new(),
             title: title.into(),
             body: String::new(),
         };
@@ -4851,22 +5525,52 @@ mod tests {
     }
 
     #[test]
-    fn the_time_list_counts_quarters_and_for_an_end_the_length() {
+    fn lengths_are_listed_only_for_an_event_shorter_than_a_day() {
+        assert_eq!(
+            lengths_from("2026-12-21", "9:00", "2026-12-21", "10:00"),
+            Some((9, 0))
+        );
+        assert_eq!(
+            lengths_from("2026-12-25", "23:00", "2026-12-26", "0:30"),
+            Some((23, 0))
+        );
+        // Monday 9:00 to Tuesday 11:00: from the list, 12:00 would end it on Monday.
+        assert_eq!(
+            lengths_from("2026-12-21", "9:00", "2026-12-22", "11:00"),
+            None
+        );
+        assert_eq!(
+            lengths_from("2026-12-21", "9:00", "2026-12-21", "8:00"),
+            None
+        );
+        assert_eq!(lengths_from("x", "9:00", "2026-12-21", "8:00"), None);
+    }
+
+    #[test]
+    fn the_time_list_is_the_webs_for_a_start_and_an_end() {
         let starts = time_choices(None, false);
         assert_eq!(starts.len(), 96);
-        assert_eq!(starts[0], ("0:00".to_owned(), "0:00".to_owned()));
-        assert_eq!(starts[38], ("9:30".to_owned(), "9:30".to_owned()));
-        let ends = time_choices(Some((9, 30)), true);
-        assert_eq!(ends[0], ("9:45".to_owned(), "9:45am (15 mins)".to_owned()));
+        assert_eq!(starts[0], (0, "0:00".to_owned()));
+        assert_eq!(starts[38], (9 * 60 + 30, "9:30".to_owned()));
+        // As read in the web's editor for a start at 11:30am.
+        let ends = time_choices(Some((11, 30)), true);
+        let labels: Vec<&str> = ends.iter().map(|(_, l)| l.as_str()).collect();
         assert_eq!(
-            ends[2],
-            ("10:15".to_owned(), "10:15am (45 mins)".to_owned())
+            labels[..7],
+            [
+                "11:30am (0 mins)",
+                "11:45am (15 mins)",
+                "12pm (30 mins)",
+                "12:15pm (45 mins)",
+                "12:30pm (1 hr)",
+                "1pm (1.5 hrs)",
+                "1:30pm (2 hrs)"
+            ]
         );
-        assert_eq!(ends[3].1, "10:30am (1 hr)");
-        assert_eq!(ends[4].1, "10:45am (1.25 hrs)");
-        assert_eq!(ends[5].1, "11am (1.5 hrs)");
-        assert_eq!(ends[7].1, "11:30am (2 hrs)");
-        assert_eq!(ends.last().unwrap().0, "23:45");
+        assert_eq!(labels.last(), Some(&"11am (23.5 hrs)"));
+        assert!(labels.contains(&"12am (12.5 hrs)"));
+        // Past midnight the minutes count on into the next day.
+        assert_eq!(ends.last().unwrap().0, 11 * 60 + 30 + 23 * 60 + 30);
     }
 
     #[test]

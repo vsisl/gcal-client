@@ -240,6 +240,7 @@ owner's two test accounts only).
 | `meet.py` | a Google Meet link: create, remove, undo | — |
 | `subscribe.py` | adding a calendar to the account's list and taking it off (a public holiday calendar), a refused one | — |
 | `calendars.py` | a calendar of the account's own: create, colour, rename, delete (named "AT cal") | — |
+| `move.py` | moving an event and a series to another calendar of the account, undo, the refusal for one occurrence (makes and deletes "AT move cal") | the `plain` and the `series` fixtures |
 | `zoom.py` | zoom through the settings | — |
 | `perms.py` | the settings' list of what the account allows (reads only; "Allow" is not pressed) | — |
 | `pair.py` | an invitation between two test accounts, from both sides: invite, answer, rename, delete | a second test account and a second test app (below) |

@@ -1748,12 +1748,13 @@ dependencies = [
 
 [[package]]
 name = "gcal-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
  "chrono-tz",
  "dirs",
+ "futures-util",
  "gcal-core",
  "gcal-google",
  "gcal-store",
@@ -1772,7 +1773,7 @@ dependencies = [
 
 [[package]]
 name = "gcal-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -1783,7 +1784,7 @@ dependencies = [
 
 [[package]]
 name = "gcal-google"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -1801,7 +1802,7 @@ dependencies = [
 
 [[package]]
 name = "gcal-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "gcal-core",
@@ -1812,7 +1813,7 @@ dependencies = [
 
 [[package]]
 name = "gcal-sync"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gcal-google",
  "gcal-store",

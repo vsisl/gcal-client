@@ -64,7 +64,11 @@ def wait(what, cond, timeout=25):
         except Exception as e:
             pass
         time.sleep(0.5)
-    print("FAIL", what); shot("fail-" + what.replace(" ", "-")[:40]); return False
+    print("FAIL", what); shot("fail-" + what.replace(" ", "-")[:40])
+    failures.append(what)
+    return False
+# What failed so far, for a script to end with an error (sys.exit(1 if failures ...)).
+failures = []
 DEL, DOWN, ENTER, ESC = "\u007f", "\uf701", "\n", "\u001b"
 
 

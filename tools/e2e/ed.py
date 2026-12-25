@@ -78,6 +78,65 @@ time.sleep(3); key("z")
 wait("undo all day: timed again", lambda: ev("AT edit")["start"].get("dateTime") == start and not ev("AT edit")["start"].get("date"))
 time.sleep(11)
 
+# 2c. Custom repeat rules from the card: every 2 weeks on two weekdays, 5 times; then
+# monthly on the n-th weekday until a date. Each checked at Google, then undone.
+from datetime import date as _date, timedelta as _td
+day0 = _date.fromisoformat(start[:10])
+names = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+codes = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
+other = 3 if day0.weekday() != 3 else 0  # Thursday, or Monday for a Thursday start
+call("click_element", elementHandle=items("AT edit")[0]); time.sleep(0.4)
+key("e"); time.sleep(0.5)
+choose("Does not repeat", "Custom...")
+click("Checkbox", names[other])
+type_into("1", "2", erase=1)
+click("ListItem", "After")
+type_into("13", "5", erase=2)
+shot("ed-custom-weekly")
+click("Button", "Done")
+click("Button", "Save")
+days = ",".join(codes[d] for d in sorted({day0.weekday(), other}))
+weekly = f"RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY={days};COUNT=5"
+# Google writes the parts in an order of its own (FREQ;COUNT;INTERVAL;BYDAY).
+def parts(rule): return set(rule.removeprefix("RRULE:").split(";"))
+wait("custom: every 2 weeks on two days, 5 times, at Google",
+     lambda: [parts(r) for r in ev("AT edit").get("recurrence") or []] == [parts(weekly)])
+print("   rule:", ev("AT edit").get("recurrence"))
+time.sleep(3); key("z")
+wait("undo custom: no rule", lambda: not ev("AT edit").get("recurrence"))
+time.sleep(11)
+
+call("click_element", elementHandle=items("AT edit")[0]); time.sleep(0.4)
+key("e"); time.sleep(0.5)
+choose("Does not repeat", "Custom...")
+choose("week", "month")
+monthly = [label(h) for h in find("Combobox") if label(h).startswith("Monthly on")]
+click("Combobox", monthly[0])
+nth = [label(h) for h in find("ListItem") if label(h).startswith("Monthly on the")][0]
+click("ListItem", nth)
+click("ListItem", "On")
+until = (day0 + _td(days=90)).isoformat()
+type_into("2027-03-22", until, erase=10)
+shot("ed-custom-monthly")
+click("Button", "Done")
+click("Button", "Save")
+# The first "Monthly on the ..." choice: the n-th such weekday of the month, or the
+# last one when the start is the fifth.
+nth = (day0.day - 1) // 7 + 1
+byday = f"{nth if nth <= 4 else -1}{codes[day0.weekday()]}"
+def monthly_until(rules):
+    p = parts(rules[0]) if len(rules) == 1 else set()
+    untils = [x for x in p if x.startswith("UNTIL=")]
+    return ("FREQ=MONTHLY" in p and f"BYDAY={byday}" in p
+            and len(untils) == 1 and untils[0].startswith("UNTIL=" + until.replace("-", "") + "T")
+            and untils[0].endswith("Z"))
+wait("custom: monthly on the n-th weekday until a date, at Google",
+     lambda: monthly_until(ev("AT edit").get("recurrence") or []))
+print("   rule:", ev("AT edit").get("recurrence"), "chosen:", nth)
+time.sleep(3); key("z")
+wait("undo custom: no rule", lambda: not ev("AT edit").get("recurrence"))
+time.sleep(11)
+
 # 3. A wrong date is refused in words and nothing is sent.
 call("click_element", elementHandle=items("AT edit")[0]); time.sleep(0.4)
 key("e"); time.sleep(0.5)
@@ -106,3 +165,4 @@ key(ENTER)
 wait("this: one occurrence has the location", lambda: [e.get("location") for e in events() if e.get("recurringEventId") == masters("AT series X")[0]["id"] and e.get("location")] == ["Here"])
 print("   series itself has no location:", "location" not in masters("AT series X")[0])
 time.sleep(1); shot("ed-end")
+sys.exit(1 if failures else 0)

@@ -413,6 +413,34 @@ impl Store {
         Ok(())
     }
 
+    /// Takes an event that was moved at Google to another calendar of the account
+    /// along in the cache: with a series, its changed and deleted occurrences too (they
+    /// move with it). `item` is the event as Google answered the move. Whatever the
+    /// other calendar held under those identifiers is replaced.
+    pub fn move_event(
+        &mut self,
+        account: AccountId,
+        from: &str,
+        to: &str,
+        item: &Value,
+    ) -> Result<()> {
+        let id = item["id"].as_str().unwrap_or_default();
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM events WHERE account_id = ?1 AND calendar_id = ?2
+             AND (id = ?3 OR recurring_event_id = ?3)",
+            params![account, to, id],
+        )?;
+        tx.execute(
+            "UPDATE events SET calendar_id = ?3 WHERE account_id = ?1 AND calendar_id = ?2
+             AND (id = ?4 OR recurring_event_id = ?4)",
+            params![account, from, to, id],
+        )?;
+        save_event(&tx, account, to, item)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Whether the cache holds changed or deleted occurrences of a series.
     pub fn has_occurrences(
         &self,
@@ -682,6 +710,52 @@ mod tests {
             .collect();
         ids.sort();
         assert_eq!(ids, ["a", "b"]);
+    }
+
+    #[test]
+    fn a_moved_series_takes_its_occurrences_along() {
+        let (mut store, account) = store_with_calendar();
+        let list = [
+            json!({"id": "cal", "summary": "Cal"}),
+            json!({"id": "other"}),
+        ];
+        store
+            .apply_calendar_list(account, &list, Some("list-2"), true)
+            .unwrap();
+        let series = json!({"id": "s", "status": "confirmed",
+            "start": {"dateTime": "2026-11-16T09:00:00Z"}, "end": {"dateTime": "2026-11-16T10:00:00Z"},
+            "recurrence": ["RRULE:FREQ=DAILY"]});
+        let changed = json!({"id": "s_1", "status": "confirmed", "recurringEventId": "s",
+            "originalStartTime": {"dateTime": "2026-11-17T09:00:00Z"},
+            "start": {"dateTime": "2026-11-17T10:00:00Z"}, "end": {"dateTime": "2026-11-17T11:00:00Z"}});
+        let other = json!({"id": "x", "status": "confirmed",
+            "start": {"dateTime": "2026-11-16T09:00:00Z"}, "end": {"dateTime": "2026-11-16T10:00:00Z"}});
+        store
+            .apply_events(
+                account,
+                "cal",
+                &[series.clone(), changed, other],
+                None,
+                true,
+            )
+            .unwrap();
+        let mut moved = series;
+        moved["etag"] = json!("\"2\"");
+        store.move_event(account, "cal", "other", &moved).unwrap();
+        let ids = |calendar: &str| {
+            let mut ids: Vec<String> = store
+                .calendar_events(account, calendar)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.event.id)
+                .collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(ids("cal"), ["x"]);
+        assert_eq!(ids("other"), ["s", "s_1"]);
+        let json = store.event_json(account, "other", "s").unwrap().unwrap();
+        assert_eq!(json["etag"], "\"2\"");
     }
 
     #[test]

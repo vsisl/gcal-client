@@ -9,8 +9,8 @@ publish = false
 workspace = true
 
 [dependencies]
-gcal-google = { version = "0.2.0", path = "../google" }
-gcal-store = { version = "0.2.0", path = "../store" }
+gcal-google = { version = "0.3.0", path = "../google" }
+gcal-store = { version = "0.3.0", path = "../store" }
 thiserror = "2.0.21"
 
 [dev-dependencies]

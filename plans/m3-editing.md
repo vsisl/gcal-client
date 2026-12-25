@@ -50,10 +50,12 @@ unless said otherwise.
 
 ## Left out of M3 on purpose, for later
 
-- Date and time pickers (dates and times are typed), custom repeat rules, the
-  description's formatting toolbar and preview (an edited description is saved as
-  plain text; an untouched one keeps its formatting).
-- Changing an event's time zone; moving an event to another calendar.
+- The description's formatting toolbar and preview (an edited description is saved
+  as plain text; an untouched one keeps its formatting). (Date and time pickers came
+  with v0.2.0; custom repeat rules with `editor-completeness`.)
+- Changing an event's time zone. (Moving an event to another calendar of the same
+  account came with `editor-completeness`; to another account's calendar it is not
+  offered: that would be delete and create, losing the guests' answers.)
 - Editing or dragging events that have guests (M4, with notifications).
 - Dragging in the month view, and between the all-day strip and the hours.
 - Undo after "this and following" edits.
