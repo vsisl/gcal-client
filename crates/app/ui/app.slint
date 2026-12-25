@@ -188,6 +188,8 @@ export struct EditorForm {
     start-time: string,
     end-time: string,
     repeat: int,
+    // A rule made in the custom card ("RRULE:..."), empty if none.
+    custom-rule: string,
     location: string,
     description: string,
     // 0 is the calendar's colour.
@@ -835,7 +837,9 @@ export component AppWindow inherits Window {
     in property <bool> editor-new;
     // The event repeats in a way the list does not offer: one more choice keeps that
     // as it is.
-    in property <bool> editor-custom-repeat;
+    // The repeat list, worded for the start date by Rust, with the custom rule when the
+    // event has one.
+    in property <[string]> editor-repeat-labels;
     // The event's notifications: those usual in its calendar, or its own ones, one
     // line each (up to five). Rust keeps the list.
     in property <bool> editor-usual-notices;
@@ -3685,7 +3689,7 @@ export component AppWindow inherits Window {
                             toggled => {
                                 editor-scroll.content-y = Math.max(Math.min(0px, editor-scroll.height - editor-form.preferred-height), Math.min(editor-scroll.content-y, editor-scroll.height - repeat-row.y - repeat-row.height - 8px));
                             }
-                            options: root.editor-custom-repeat ? [@tr("Does not repeat"), @tr("Daily"), @tr("Weekly on the same weekday"), @tr("Monthly on the same day"), @tr("Annually on the same date"), @tr("Every weekday (Monday to Friday)"), @tr("As it repeats now")] : [@tr("Does not repeat"), @tr("Daily"), @tr("Weekly on the same weekday"), @tr("Monthly on the same day"), @tr("Annually on the same date"), @tr("Every weekday (Monday to Friday)")];
+                            options: root.editor-repeat-labels;
                             current: root.editor.repeat;
                             chosen(i) => {
                                 root.editor.repeat = i;

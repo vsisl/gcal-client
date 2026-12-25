@@ -6,9 +6,10 @@
 //! so whatever the form cannot express (a formatted description, an unusual reminder or
 //! repeat rule) is left alone unless the user changed that very field.
 
-use chrono::{DateTime, Duration, NaiveDate, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use gcal_core::recurrence::{remaining_series, shift_weekdays, split_dates};
+use gcal_core::repeat::{Repeat, day_name, nth_of_month, ordinal};
 use gcal_core::text::plain_text;
 use gcal_core::{Event, EventTime};
 use serde_json::{Value, json};
@@ -20,7 +21,8 @@ const REPEAT_WEEKLY: usize = 2;
 const REPEAT_MONTHLY: usize = 3;
 const REPEAT_YEARLY: usize = 4;
 const REPEAT_WEEKDAYS: usize = 5;
-/// The event's own rule, which is none of the above; kept as it is.
+/// A rule that is none of the above: the event's own (kept as it is), or one made in
+/// the custom card (`Form::custom_rule`).
 pub const REPEAT_CUSTOM: usize = 6;
 
 /// How many notifications Google lets an event have.
@@ -48,6 +50,9 @@ pub struct Form {
     pub start_time: String,
     pub end_time: String,
     pub repeat: usize,
+    /// A rule made in the custom card, as an `RRULE:` line; empty if none was made.
+    /// It replaces the event's own rule when `repeat` is `REPEAT_CUSTOM`.
+    pub custom_rule: String,
     pub location: String,
     pub description: String,
     /// 0 for the calendar's colour, else the number of one of Google's event colours.
@@ -132,19 +137,88 @@ fn set_times(form: &mut Form, start: EventTime, end: EventTime, zone: Tz) {
     }
 }
 
-/// The repeat rules a choice stands for, for an event starting on `start`.
-fn repeat_rules(choice: usize, start: NaiveDate, kept: &Kept) -> Vec<String> {
+/// Which weekday of its month the web's "monthly" choice repeats on, for a start on
+/// `start`: the n-th (first to fourth), or the last when it is the fifth.
+fn monthly_weekday(start: NaiveDate) -> i8 {
+    match nth_of_month(start) {
+        n @ 1..=4 => n,
+        _ => -1,
+    }
+}
+
+/// The repeat rules a choice stands for, for an event starting on `start`. For
+/// `REPEAT_CUSTOM`, a rule made in the custom card (`custom`), with the extra and
+/// left-out dates the event had; else the event's own lines.
+fn repeat_rules(choice: usize, start: NaiveDate, kept: &Kept, custom: &str) -> Vec<String> {
     let weekday = start.format("%a").to_string().to_uppercase();
     let rule = match choice {
         REPEAT_DAILY => "RRULE:FREQ=DAILY".to_owned(),
         REPEAT_WEEKLY => format!("RRULE:FREQ=WEEKLY;BYDAY={}", &weekday[..2]),
-        REPEAT_MONTHLY => "RRULE:FREQ=MONTHLY".to_owned(),
+        REPEAT_MONTHLY => format!(
+            "RRULE:FREQ=MONTHLY;BYDAY={}{}",
+            monthly_weekday(start),
+            &weekday[..2]
+        ),
         REPEAT_YEARLY => "RRULE:FREQ=YEARLY".to_owned(),
         REPEAT_WEEKDAYS => "RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR".to_owned(),
+        REPEAT_CUSTOM if !custom.is_empty() => {
+            let mut lines = vec![custom.to_owned()];
+            lines.extend(
+                kept.recurrence
+                    .iter()
+                    .filter(|line| !line.to_ascii_uppercase().starts_with("RRULE"))
+                    .cloned(),
+            );
+            return lines;
+        }
         REPEAT_CUSTOM => return kept.recurrence.clone(),
         _ => return Vec::new(),
     };
     vec![rule]
+}
+
+/// The rule the list's custom entry stands for: one made in the custom card, else the
+/// event's own when it is none of the fixed choices. `None` when there is neither.
+pub fn custom_line(form: &Form, kept: &Kept, start: NaiveDate) -> Option<String> {
+    if !form.custom_rule.is_empty() {
+        return Some(form.custom_rule.clone());
+    }
+    let fixed = (REPEAT_NONE..REPEAT_CUSTOM)
+        .any(|choice| repeat_rules(choice, start, kept, "") == kept.recurrence);
+    if fixed {
+        return None;
+    }
+    kept.recurrence
+        .iter()
+        .find(|line| line.to_ascii_uppercase().starts_with("RRULE:"))
+        .cloned()
+        .or_else(|| (!kept.recurrence.is_empty()).then(String::new))
+}
+
+/// The repeat list as the web words it for a start on `start`: "Weekly on Tuesday",
+/// "Monthly on the fourth Tuesday", "Annually on December 22"; then, if there is one,
+/// the custom rule in words (or "As it repeats now" for one the card cannot show).
+pub fn repeat_labels(start: NaiveDate, custom: Option<&str>, zone: Tz) -> Vec<String> {
+    let weekday = day_name(start.weekday());
+    let mut labels = vec![
+        "Does not repeat".to_owned(),
+        "Daily".to_owned(),
+        format!("Weekly on {weekday}"),
+        format!(
+            "Monthly on the {} {weekday}",
+            ordinal(monthly_weekday(start))
+        ),
+        format!("Annually on {}", start.format("%B %-d")),
+        "Every weekday (Monday to Friday)".to_owned(),
+    ];
+    if let Some(line) = custom {
+        labels.push(
+            Repeat::parse(line, zone)
+                .map(|repeat| repeat.describe(start))
+                .unwrap_or_else(|| "As it repeats now".to_owned()),
+        );
+    }
+    labels
 }
 
 /// The form for an existing event. `resource` is the event (for an occurrence of a
@@ -233,7 +307,7 @@ pub fn form_of(resource: &Value, start: EventTime, end: EventTime, zone: Tz) -> 
     form.repeat = match series_day {
         _ if kept.recurrence.is_empty() => REPEAT_NONE,
         Some(day) => (REPEAT_DAILY..REPEAT_CUSTOM)
-            .find(|choice| repeat_rules(*choice, day, &kept) == kept.recurrence)
+            .find(|choice| repeat_rules(*choice, day, &kept, "") == kept.recurrence)
             .unwrap_or(REPEAT_CUSTOM),
         None => REPEAT_CUSTOM,
     };
@@ -399,7 +473,7 @@ pub fn fields(form: &Form, kept: &Kept, zone: Tz) -> Result<Value, String> {
         "summary": form.title.trim(),
         "start": start,
         "end": end,
-        "recurrence": repeat_rules(form.repeat, first, kept),
+        "recurrence": repeat_rules(form.repeat, first, kept, &form.custom_rule),
         "location": form.location.trim(),
         "description": form.description.trim(),
         "colorId": if form.color == 0 { Value::Null } else { json!(form.color.to_string()) },
@@ -1033,6 +1107,7 @@ mod tests {
                 start_time: "12:00".into(),
                 end_time: "13:00".into(),
                 repeat: REPEAT_CUSTOM,
+                custom_rule: String::new(),
                 location: "Canteen".into(),
                 description: "Bring cake".into(),
                 color: 7,
@@ -1092,6 +1167,55 @@ mod tests {
     }
 
     #[test]
+    fn the_repeat_list_is_worded_for_the_start_and_lists_a_custom_rule() {
+        let start: NaiveDate = "2026-12-22".parse().unwrap();
+        let labels = repeat_labels(start, None, zone());
+        assert_eq!(labels[2], "Weekly on Tuesday");
+        assert_eq!(labels[3], "Monthly on the fourth Tuesday");
+        assert_eq!(labels[4], "Annually on December 22");
+        assert_eq!(labels.len(), 6);
+        // The 29th is the fifth Tuesday: the web says "last".
+        let late = repeat_labels("2026-12-29".parse().unwrap(), None, zone());
+        assert_eq!(late[3], "Monthly on the last Tuesday");
+        let custom = repeat_labels(start, Some("RRULE:FREQ=DAILY;INTERVAL=2"), zone());
+        assert_eq!(custom[6], "Every 2 days");
+        let odd = repeat_labels(
+            start,
+            Some("RRULE:FREQ=MONTHLY;BYSETPOS=-1;BYDAY=MO"),
+            zone(),
+        );
+        assert_eq!(odd[6], "As it repeats now");
+
+        let kept = |lines: &[&str]| Kept {
+            recurrence: lines.iter().map(|l| l.to_string()).collect(),
+            ..Kept::default()
+        };
+        let form = Form::default();
+        // A fixed rule has no custom entry; another one does.
+        assert_eq!(
+            custom_line(&form, &kept(&["RRULE:FREQ=DAILY"]), start),
+            None
+        );
+        assert_eq!(
+            custom_line(&form, &kept(&["RRULE:FREQ=DAILY;COUNT=3"]), start).as_deref(),
+            Some("RRULE:FREQ=DAILY;COUNT=3")
+        );
+        // A rule made in the card replaces the rule but keeps the left-out dates.
+        let made = Form {
+            custom_rule: "RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO".into(),
+            ..Form::default()
+        };
+        let had = kept(&["RRULE:FREQ=DAILY", "EXDATE:20261224T090000Z"]);
+        assert_eq!(
+            repeat_rules(REPEAT_CUSTOM, start, &had, &made.custom_rule),
+            [
+                "RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO",
+                "EXDATE:20261224T090000Z"
+            ]
+        );
+    }
+
+    #[test]
     fn common_rules_and_reminders_are_recognised() {
         let event = |extra: Value| {
             let mut event = json!({
@@ -1119,7 +1243,9 @@ mod tests {
         assert_eq!(repeat("RRULE:FREQ=DAILY"), REPEAT_DAILY);
         assert_eq!(repeat("RRULE:FREQ=WEEKLY;BYDAY=TU"), REPEAT_WEEKLY);
         assert_eq!(repeat("RRULE:FREQ=WEEKLY;BYDAY=WE"), REPEAT_CUSTOM);
-        assert_eq!(repeat("RRULE:FREQ=MONTHLY"), REPEAT_MONTHLY);
+        // 17 November 2026 is the third Tuesday: the web's monthly choice.
+        assert_eq!(repeat("RRULE:FREQ=MONTHLY;BYDAY=3TU"), REPEAT_MONTHLY);
+        assert_eq!(repeat("RRULE:FREQ=MONTHLY"), REPEAT_CUSTOM);
         assert_eq!(repeat("RRULE:FREQ=YEARLY"), REPEAT_YEARLY);
         assert_eq!(
             repeat("RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR"),

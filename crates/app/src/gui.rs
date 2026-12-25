@@ -1274,6 +1274,7 @@ fn to_window(form: &Form) -> EditorForm {
         start_time: form.start_time.as_str().into(),
         end_time: form.end_time.as_str().into(),
         repeat: form.repeat as i32,
+        custom_rule: form.custom_rule.as_str().into(),
         location: form.location.as_str().into(),
         description: form.description.as_str().into(),
         color: form.color as i32,
@@ -1296,6 +1297,7 @@ fn from_window(form: &EditorForm) -> Form {
         start_time: form.start_time.to_string(),
         end_time: form.end_time.to_string(),
         repeat: form.repeat.max(0) as usize,
+        custom_rule: form.custom_rule.to_string(),
         location: form.location.to_string(),
         description: form.description.to_string(),
         color: form.color.max(0) as usize,
@@ -3000,7 +3002,6 @@ impl View {
             .chain(EVENT_COLORS.iter().map(|(_, value)| rgb(*value)))
             .collect();
         ui.set_editor_colors(ModelRc::from(Rc::new(VecModel::from(colors))));
-        ui.set_editor_custom_repeat(form.repeat == editor::REPEAT_CUSTOM);
         ui.set_editor_usual_notices(form.usual_notifications);
         self.editor_notices.set_vec(
             form.notifications
@@ -3060,6 +3061,7 @@ impl View {
             own: None,
             series: None,
         }));
+        self.update_repeat_labels(ui, &ui.get_editor());
         ui.set_detail_visible(false);
         ui.set_editor_visible(true);
     }
@@ -3206,6 +3208,28 @@ impl View {
     /// The editor's form after its start was typed into: the end moves along, so that
     /// the event stays as long as it was (as the web does). `before` is the form as it
     /// was; while the new start cannot be read (half typed), the end stays.
+    /// The repeat list, worded for the form's start date as the web words it, with the
+    /// custom rule (made in the card, or the event's own) when there is one.
+    fn update_repeat_labels(&self, ui: &AppWindow, window: &EditorForm) {
+        let form = from_window(window);
+        let Ok(start) = NaiveDate::parse_from_str(form.start_date.trim(), "%Y-%m-%d") else {
+            return;
+        };
+        let kept = self
+            .editing
+            .borrow()
+            .as_ref()
+            .map(|editing| editing.kept.clone())
+            .unwrap_or_default();
+        let custom = editor::custom_line(&form, &kept, start);
+        let labels: Vec<SharedString> =
+            editor::repeat_labels(shown_dates(start), custom.as_deref(), self.zone)
+                .into_iter()
+                .map(SharedString::from)
+                .collect();
+        ui.set_editor_repeat_labels(ModelRc::from(Rc::new(VecModel::from(labels))));
+    }
+
     fn start_edited(&self, before: EditorForm, date: &str, time: &str) -> EditorForm {
         let mut form = before;
         form.start_date = date.into();
@@ -3217,6 +3241,9 @@ impl View {
         {
             form.end_date = end_date.into();
             form.end_time = end_time.into();
+        }
+        if let Some(ui) = self.ui.upgrade() {
+            self.update_repeat_labels(&ui, &form);
         }
         form
     }
