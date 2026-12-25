@@ -1457,7 +1457,14 @@ impl Worker {
         store.move_event(account, calendar_id, destination, &moved)?;
         drop(saving);
         let _ = self.sync_accounts().await;
-        Ok(moved["etag"].as_str().unwrap_or_default().to_owned())
+        // Google gives a moved event a new version once more after answering the move
+        // (seen with the test account): the undo compares with the version the sync
+        // just brought, or it would always be refused.
+        let id = moved["id"].as_str().unwrap_or(event_id);
+        let synced = store
+            .event_json(account, destination, id)?
+            .and_then(|now| now["etag"].as_str().map(str::to_owned));
+        Ok(synced.unwrap_or_else(|| moved["etag"].as_str().unwrap_or_default().to_owned()))
     }
 
     /// Creates an event at Google, saves what Google made of it and returns its
