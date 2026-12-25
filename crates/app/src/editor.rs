@@ -180,6 +180,19 @@ fn repeat_rules(choice: usize, start: NaiveDate, kept: &Kept, custom: &str) -> V
     vec![rule]
 }
 
+/// Whether two sets of recurrence lines say the same. Google stores a rule's parts
+/// in an order of its own (FREQ=WEEKLY;COUNT=5;INTERVAL=2;BYDAY=TH,FR for what was
+/// sent as FREQ=WEEKLY;INTERVAL=2;BYDAY=TH,FR;COUNT=5), so parts are compared as sets.
+fn same_rules(a: &[String], b: &[String]) -> bool {
+    let parts = |line: &String| {
+        let (name, rest) = line.split_once(':').unwrap_or((line, ""));
+        let mut parts: Vec<String> = rest.split(';').map(str::to_ascii_uppercase).collect();
+        parts.sort();
+        (name.to_ascii_uppercase(), parts)
+    };
+    a.len() == b.len() && a.iter().map(parts).eq(b.iter().map(parts))
+}
+
 /// The rule the list's custom entry stands for: one made in the custom card, else the
 /// event's own when it is none of the fixed choices. `None` when there is neither.
 pub fn custom_line(form: &Form, kept: &Kept, start: NaiveDate) -> Option<String> {
@@ -187,7 +200,7 @@ pub fn custom_line(form: &Form, kept: &Kept, start: NaiveDate) -> Option<String>
         return Some(form.custom_rule.clone());
     }
     let fixed = (REPEAT_NONE..REPEAT_CUSTOM)
-        .any(|choice| repeat_rules(choice, start, kept, "") == kept.recurrence);
+        .any(|choice| same_rules(&repeat_rules(choice, start, kept, ""), &kept.recurrence));
     if fixed {
         return None;
     }
@@ -208,8 +221,12 @@ pub fn rule_of_form(form: &Form, kept: &Kept, start: NaiveDate) -> Option<String
 
 /// The fixed choice of the list that `rule` is, for a start on `start`.
 pub fn fixed_choice(rule: &str, start: NaiveDate) -> Option<usize> {
-    (REPEAT_DAILY..REPEAT_CUSTOM)
-        .find(|choice| repeat_rules(*choice, start, &Kept::default(), "") == [rule])
+    (REPEAT_DAILY..REPEAT_CUSTOM).find(|choice| {
+        same_rules(
+            &repeat_rules(*choice, start, &Kept::default(), ""),
+            &[rule.to_owned()],
+        )
+    })
 }
 
 /// The custom card's fields, as the window has them.
@@ -465,7 +482,7 @@ pub fn form_of(resource: &Value, start: EventTime, end: EventTime, zone: Tz) -> 
     form.repeat = match series_day {
         _ if kept.recurrence.is_empty() => REPEAT_NONE,
         Some(day) => (REPEAT_DAILY..REPEAT_CUSTOM)
-            .find(|choice| repeat_rules(*choice, day, &kept, "") == kept.recurrence)
+            .find(|choice| same_rules(&repeat_rules(*choice, day, &kept, ""), &kept.recurrence))
             .unwrap_or(REPEAT_CUSTOM),
         None => REPEAT_CUSTOM,
     };
@@ -1471,6 +1488,8 @@ mod tests {
         assert_eq!(repeat("RRULE:FREQ=DAILY"), REPEAT_DAILY);
         assert_eq!(repeat("RRULE:FREQ=WEEKLY;BYDAY=TU"), REPEAT_WEEKLY);
         assert_eq!(repeat("RRULE:FREQ=WEEKLY;BYDAY=WE"), REPEAT_CUSTOM);
+        // In the order Google stores parts, still the list's choice.
+        assert_eq!(repeat("RRULE:BYDAY=TU;FREQ=WEEKLY"), REPEAT_WEEKLY);
         // 17 November 2026 is the third Tuesday: the web's monthly choice.
         assert_eq!(repeat("RRULE:FREQ=MONTHLY;BYDAY=3TU"), REPEAT_MONTHLY);
         assert_eq!(repeat("RRULE:FREQ=MONTHLY"), REPEAT_CUSTOM);
