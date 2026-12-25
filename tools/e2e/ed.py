@@ -120,11 +120,16 @@ type_into("2027-03-22", until, erase=10)
 shot("ed-custom-monthly")
 click("Button", "Done")
 click("Button", "Save")
+# The first "Monthly on the ..." choice: the n-th such weekday of the month, or the
+# last one when the start is the fifth.
+nth = (day0.day - 1) // 7 + 1
+byday = f"{nth if nth <= 4 else -1}{codes[day0.weekday()]}"
 def monthly_until(rules):
     p = parts(rules[0]) if len(rules) == 1 else set()
-    return ("FREQ=MONTHLY" in p
-            and any(x.startswith("BYDAY=") and x[6:7].isdigit() for x in p)
-            and any(x.startswith("UNTIL=" + until.replace("-", "")) for x in p))
+    untils = [x for x in p if x.startswith("UNTIL=")]
+    return ("FREQ=MONTHLY" in p and f"BYDAY={byday}" in p
+            and len(untils) == 1 and untils[0].startswith("UNTIL=" + until.replace("-", "") + "T")
+            and untils[0].endswith("Z"))
 wait("custom: monthly on the n-th weekday until a date, at Google",
      lambda: monthly_until(ev("AT edit").get("recurrence") or []))
 print("   rule:", ev("AT edit").get("recurrence"), "chosen:", nth)
@@ -160,3 +165,4 @@ key(ENTER)
 wait("this: one occurrence has the location", lambda: [e.get("location") for e in events() if e.get("recurringEventId") == masters("AT series X")[0]["id"] and e.get("location")] == ["Here"])
 print("   series itself has no location:", "location" not in masters("AT series X")[0])
 time.sleep(1); shot("ed-end")
+sys.exit(1 if failures else 0)
