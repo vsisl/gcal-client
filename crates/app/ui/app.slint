@@ -877,6 +877,9 @@ export component AppWindow inherits Window {
     callback editor-notice-usual();
     in property <string> editor-calendar-name;
     in property <[string]> editor-calendars;
+    // An existing event can go to another calendar of its account: the calendar is
+    // then a choice (`editor-calendars`, `draft-calendar`) as for a new event.
+    in property <bool> editor-can-move;
     // The calendar's colour, then Google's event colours.
     in property <[color]> editor-colors;
     // Why the form cannot be saved as it is.
@@ -4158,7 +4161,7 @@ export component AppWindow inherits Window {
 
                     calendar-row := EditorRow {
                         label: @tr("Calendar");
-                        if root.editor-new: Choice {
+                        if root.editor-new || root.editor-can-move: Choice {
                             // Scrolled so that the open list is in sight, and back
                             // within the form when it closes.
                             toggled => {
@@ -4173,7 +4176,7 @@ export component AppWindow inherits Window {
                                 root.editor-guest-typed(root.editor.guests, i);
                             }
                         }
-                        if !root.editor-new: Text {
+                        if !root.editor-new && !root.editor-can-move: Text {
                             height: 36px;
                             text: root.editor-calendar-name;
                             font-size: 14px;

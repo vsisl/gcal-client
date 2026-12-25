@@ -1054,6 +1054,13 @@ fn can_move(event: &Event, calendar: &CalendarListEntry) -> bool {
         && (event.attendees.is_empty() || event.has_guests_to_notify())
 }
 
+/// Whether the editor may offer to put `event` into another calendar of its account:
+/// an event Google lets move ("default" ones), in a calendar this account writes to,
+/// organised by the account itself (a move makes the new calendar its organiser).
+fn can_change_calendar(event: &Event, calendar: &CalendarListEntry) -> bool {
+    can_move(event, calendar) && event.organizer.as_ref().is_none_or(|o| o.is_self)
+}
+
 /// An instant moved by whole days and minutes on the local clock, so that a move across
 /// a change of the clocks keeps the time of day.
 fn shift(instant: DateTime<Utc>, days: i64, minutes: i64, zone: Tz) -> DateTime<Utc> {
@@ -1263,6 +1270,8 @@ struct Saved {
     /// The event and its series as they were when the editor opened.
     own: Option<serde_json::Value>,
     series: Option<serde_json::Value>,
+    /// Another calendar of the account chosen for the event: it moves there.
+    destination: Option<String>,
 }
 
 fn to_window(form: &Form) -> EditorForm {
@@ -1463,6 +1472,64 @@ enum UndoKind {
     /// Give one occurrence of a series these fields back; which event that is, the
     /// worker tells once it has changed or deleted it.
     Occurrence(serde_json::Value),
+    /// Move an event back to the calendar it came from, and give it these fields back
+    /// (an empty object for none). The undo's own calendar is where it went.
+    Move {
+        event_id: String,
+        back_to: String,
+        changes: serde_json::Value,
+    },
+}
+
+const WHOLE_SERIES_ONLY: &str =
+    "Only a whole event or series can go to another calendar: choose \"All events\".";
+
+/// The change and its undo, for an editor change that also puts the event into
+/// `destination`: a move, with the field changes made first. Only a whole event or
+/// series can move, so a change to one occurrence or to "this and following" is
+/// refused in a sentence.
+fn with_move(
+    planned: Option<(Edit, Option<UndoKind>)>,
+    target: &Target,
+    destination: &str,
+) -> Result<(Edit, Option<UndoKind>), String> {
+    let (event_id, etag, changes, undo) = match planned {
+        None => (
+            target
+                .occurrence
+                .as_ref()
+                .map_or(target.event_id.clone(), |o| o.series_id.clone()),
+            None,
+            None,
+            None,
+        ),
+        Some((
+            Edit::Event {
+                event_id,
+                etag,
+                changes,
+            },
+            undo,
+        )) => (event_id, etag, Some(changes), undo),
+        Some(_) => return Err(WHOLE_SERIES_ONLY.to_owned()),
+    };
+    let back = match undo {
+        Some(UndoKind::Patch { changes, .. }) => changes,
+        _ => serde_json::json!({}),
+    };
+    Ok((
+        Edit::Move {
+            event_id: event_id.clone(),
+            etag: etag.or_else(|| target.etag.clone().filter(|_| target.occurrence.is_none())),
+            destination: destination.to_owned(),
+            changes,
+        },
+        Some(UndoKind::Move {
+            event_id,
+            back_to: target.calendar_id.clone(),
+            changes: back,
+        }),
+    ))
 }
 
 /// A new event being typed in.
@@ -1599,6 +1666,9 @@ struct View {
     /// The date of each of `picker_days`, as drawn: what a click picks, whatever
     /// changed in the settings since.
     picker_dates: RefCell<Vec<NaiveDate>>,
+    /// The calendars the editor offers an existing event, by id (the account's own
+    /// that it can go to); empty when it cannot change calendar.
+    editor_move_calendars: RefCell<Vec<String>>,
     /// The first row of the schedule's list on or after today.
     schedule_today_row: Cell<i32>,
     /// The notifications to show while the app runs (see `rebuild_reminders`).
@@ -2839,6 +2909,36 @@ impl View {
         });
     }
 
+    /// Sends a move, from the calendar the event is in. Its undo is made in the one it
+    /// goes to.
+    fn send_move(
+        &self,
+        target: &Target,
+        destination: &str,
+        edit: Edit,
+        undo: Option<UndoKind>,
+        notify: bool,
+    ) {
+        self.pending.borrow_mut().push_back(Pending {
+            undo: undo.map(|kind| Undo {
+                account: target.account,
+                calendar_id: destination.to_owned(),
+                kind,
+                etag: None,
+            }),
+            retry: None,
+        });
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_toast(SharedString::new());
+        }
+        let _ = self.commands.send(Command::EditEvent {
+            account: target.account,
+            calendar_id: target.calendar_id.clone(),
+            edit,
+            notify,
+        });
+    }
+
     /// The cached resources of an event and of the series it belongs to, if any.
     fn resources(
         &self,
@@ -2882,6 +2982,7 @@ impl View {
         let calendar_color = self.calendar_color(&target);
         ui.set_editor_new(false);
         ui.set_editor_calendar_name(detail.map(|d| d.calendar).unwrap_or_default());
+        self.offer_calendars(&ui, &target, &resource);
         kept.own_email = self
             .loaded
             .borrow()
@@ -2895,6 +2996,41 @@ impl View {
             editing.own = own;
             editing.series = series;
         }
+    }
+
+    /// For an event that can go to another calendar of its account, the editor's
+    /// calendar becomes a choice of those, the event's own chosen.
+    fn offer_calendars(&self, ui: &AppWindow, target: &Target, resource: &serde_json::Value) {
+        let loaded = self.loaded.borrow();
+        let event: Option<Event> = serde_json::from_value(resource.clone()).ok();
+        let own = loaded
+            .calendars
+            .iter()
+            .find(|c| c.account_id == target.account && c.entry.id == target.calendar_id);
+        let movable = matches!((&event, own), (Some(event), Some(own)) if can_change_calendar(event, &own.entry));
+        let choices: Vec<&StoredCalendar> = loaded
+            .calendars
+            .iter()
+            .filter(|c| c.account_id == target.account && c.entry.is_writable())
+            .collect();
+        if !movable || choices.len() < 2 {
+            self.editor_move_calendars.replace(Vec::new());
+            ui.set_editor_can_move(false);
+            return;
+        }
+        let labels: Vec<SharedString> = choices
+            .iter()
+            .map(|c| c.entry.display_name().into())
+            .collect();
+        let current = choices
+            .iter()
+            .position(|c| c.entry.id == target.calendar_id)
+            .unwrap_or(0);
+        self.editor_move_calendars
+            .replace(choices.iter().map(|c| c.entry.id.clone()).collect());
+        ui.set_editor_calendars(ModelRc::from(Rc::new(VecModel::from(labels))));
+        ui.set_draft_calendar(current as i32);
+        ui.set_editor_can_move(true);
     }
 
     fn calendar_color(&self, target: &Target) -> Color {
@@ -3519,8 +3655,13 @@ impl View {
             Err(problem) => return ui.set_editor_error(problem.into()),
         };
         let changes = editor::diff(&before, &after);
+        let destination = ui
+            .get_editor_can_move()
+            .then(|| self.editor_move_calendars.borrow().get(calendar).cloned())
+            .flatten()
+            .filter(|chosen| *chosen != target.calendar_id);
         self.close_editor(&ui);
-        if changes.as_object().is_none_or(|changes| changes.is_empty()) {
+        if changes.as_object().is_none_or(|changes| changes.is_empty()) && destination.is_none() {
             return;
         }
         let saved = Saved {
@@ -3533,6 +3674,7 @@ impl View {
             after,
             own: editing.own,
             series: editing.series,
+            destination,
         };
         // Guests are asked about when the event has some, or gets its first ones now.
         let repeating = saved.target.occurrence.is_some();
@@ -3559,6 +3701,25 @@ impl View {
             saved.series.clone(),
             self.zone,
         ) {
+            Ok(planned) if saved.destination.is_some() => {
+                let destination = saved.destination.clone().unwrap_or_default();
+                // Only a whole series moves, never one occurrence or a part.
+                let moved = if saved.target.occurrence.is_some() && scope != Scope::All {
+                    Err(WHOLE_SERIES_ONLY.to_owned())
+                } else {
+                    with_move(planned, &saved.target, &destination)
+                };
+                match moved {
+                    Ok((edit, undo)) => {
+                        self.send_move(&saved.target, &destination, edit, undo, notify)
+                    }
+                    Err(problem) => {
+                        if let Some(ui) = self.ui.upgrade() {
+                            ui.set_notice(problem.into());
+                        }
+                    }
+                }
+            }
             Ok(Some((edit, undo))) => self.send_edit(&saved.target, edit, undo, notify),
             Ok(None) => {}
             Err(problem) => {
@@ -3884,6 +4045,31 @@ impl View {
         else {
             return;
         };
+        if let UndoKind::Move {
+            event_id,
+            back_to,
+            changes,
+        } = kind
+        {
+            // Answered like any change: it takes its place in the queue, without an
+            // undo of its own.
+            self.pending.borrow_mut().push_back(Pending {
+                undo: None,
+                retry: None,
+            });
+            let _ = self.commands.send(Command::EditEvent {
+                account,
+                calendar_id,
+                edit: Edit::Move {
+                    event_id,
+                    etag,
+                    destination: back_to,
+                    changes: Some(changes),
+                },
+                notify: false,
+            });
+            return;
+        }
         let _ = self.commands.send(match kind {
             UndoKind::Recreate(resource) => Command::RestoreEvent {
                 account,
@@ -3905,6 +4091,7 @@ impl View {
             },
             // The worker has not said which occurrence it was.
             UndoKind::Occurrence(_) => return,
+            UndoKind::Move { .. } => return,
         });
     }
 
@@ -3954,6 +4141,7 @@ pub fn run(hidden: bool) -> Result<()> {
         schedule_pages: Cell::new(0),
         search: RefCell::default(),
         schedule_today_row: Cell::new(0),
+        editor_move_calendars: RefCell::default(),
         picker_month: Cell::new(Utc::now().with_timezone(&zone).date_naive()),
         picker_times: RefCell::default(),
         picker_days: Rc::default(),
@@ -4906,6 +5094,75 @@ mod tests {
             (date("2028-01-01"), 366)
         );
         assert_eq!(Span::Year.title(date("2026-11-18")), "2026");
+    }
+
+    #[test]
+    fn a_move_carries_the_changes_and_is_undone_by_moving_back() {
+        let at = |text: &str| EventTime::Timed(text.parse().unwrap());
+        let plain = Target {
+            account: 1,
+            calendar_id: "work".into(),
+            event_id: "e".into(),
+            etag: Some("\"1\"".into()),
+            occurrence: None,
+            movable: true,
+            guests: false,
+            can_answer: false,
+            start: at("2026-12-22T09:00:00Z"),
+            end: at("2026-12-22T10:00:00Z"),
+        };
+        // Only the calendar changed: a bare move, undone by moving back.
+        let (edit, undo) = with_move(None, &plain, "home").unwrap();
+        assert_eq!(
+            edit,
+            Edit::Move {
+                event_id: "e".into(),
+                etag: Some("\"1\"".into()),
+                destination: "home".into(),
+                changes: None
+            }
+        );
+        assert_eq!(
+            undo,
+            Some(UndoKind::Move {
+                event_id: "e".into(),
+                back_to: "work".into(),
+                changes: serde_json::json!({})
+            })
+        );
+        // With a new title: changed first, and given back on undo.
+        let planned = Some((
+            Edit::Event {
+                event_id: "e".into(),
+                etag: Some("\"1\"".into()),
+                changes: serde_json::json!({"summary": "New"}),
+            },
+            Some(UndoKind::Patch {
+                event_id: "e".into(),
+                changes: serde_json::json!({"summary": "Old"}),
+            }),
+        ));
+        let (edit, undo) = with_move(planned, &plain, "home").unwrap();
+        assert!(matches!(edit, Edit::Move { changes: Some(ref c), .. } if c["summary"] == "New"));
+        assert!(
+            matches!(undo, Some(UndoKind::Move { ref changes, .. }) if changes["summary"] == "Old")
+        );
+        // One occurrence cannot move alone.
+        let one = Some((
+            Edit::Occurrence {
+                series_id: "s".into(),
+                original_start: at("2026-12-22T09:00:00Z"),
+                known_id: None,
+                etag: None,
+                changes: serde_json::json!({}),
+                expected: None,
+            },
+            None,
+        ));
+        assert_eq!(
+            with_move(one, &plain, "home").unwrap_err(),
+            WHOLE_SERIES_ONLY
+        );
     }
 
     #[test]
