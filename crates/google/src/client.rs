@@ -458,6 +458,47 @@ impl GoogleClient {
         Ok(response.json().await?)
     }
 
+    /// One event as Google has it now. One that is gone is reported as
+    /// [`ApiError::Gone`].
+    pub async fn get_event(&self, calendar_id: &str, event_id: &str) -> Result<Value, ApiError> {
+        let response = self
+            .send(
+                Method::GET,
+                &["calendars", calendar_id, "events", event_id],
+                &[],
+                None,
+                None,
+            )
+            .await
+            .map_err(gone_if_missing)?;
+        Ok(response.json().await?)
+    }
+
+    /// Moves an event (a whole series, if it is one) to another calendar of the same
+    /// account, which makes that calendar its organiser; returns the event as it is
+    /// then. With `notify`, Google tells the guests; without, it is told to tell nobody
+    /// (left unsaid, it e-mails guests outside Google).
+    pub async fn move_event(
+        &self,
+        calendar_id: &str,
+        event_id: &str,
+        destination: &str,
+        notify: bool,
+    ) -> Result<Value, ApiError> {
+        let updates = if notify { "all" } else { "none" };
+        let response = self
+            .send(
+                Method::POST,
+                &["calendars", calendar_id, "events", event_id, "move"],
+                &[("destination", destination), ("sendUpdates", updates)],
+                None,
+                None,
+            )
+            .await
+            .map_err(gone_if_missing)?;
+        Ok(response.json().await?)
+    }
+
     /// Deletes an event. An event that is already gone is reported as [`ApiError::Gone`],
     /// which a caller wanting it deleted can treat as success. With `notify`, Google
     /// e-mails the event's guests that it was cancelled.
@@ -1450,6 +1491,37 @@ mod tests {
         });
         assert!(!refused.is_transient());
         assert!(!ApiError::Auth(AuthError::Expired).is_transient());
+    }
+
+    #[tokio::test]
+    async fn fetches_and_moves_an_event() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/calendars/me@example.com/events/e1"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"id": "e1", "etag": "\"1\""})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/calendars/me@example.com/events/e1/move"))
+            .and(query_param("destination", "trips@group"))
+            .and(query_param("sendUpdates", "none"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"id": "e1", "etag": "\"2\""})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = client(&server).await;
+        let found = client.get_event("me@example.com", "e1").await.unwrap();
+        assert_eq!(found["etag"], "\"1\"");
+        let moved = client
+            .move_event("me@example.com", "e1", "trips@group", false)
+            .await
+            .unwrap();
+        assert_eq!(moved["etag"], "\"2\"");
     }
 
     #[tokio::test]
