@@ -748,35 +748,33 @@ fn reminder_body(start: EventTime, end: EventTime, event: &Event, zone: Tz) -> S
     }
 }
 
-/// The times the editor's list offers, every quarter of an hour: (what goes into the
-/// field, what the list says). For an end on the start's day (`after` the start's hour
-/// and minute) the list starts a quarter after the start and says how long the event
-/// would be, as the web's does.
-fn time_choices(after: Option<(u32, u32)>, twelve_hour: bool) -> Vec<(String, String)> {
-    let from = after.map_or(0, |(hour, minute)| hour * 60 + minute + 15);
-    (from..24 * 60)
-        .step_by(15)
-        .map(|minutes| {
-            let (hour, minute) = (minutes / 60, minutes % 60);
-            let value = format!("{hour}:{minute:02}");
-            let shown = clock_text(hour, minute, twelve_hour);
-            let label = match after {
-                Some((h, m)) => {
-                    let length = minutes - (h * 60 + m);
-                    let length = if length < 60 {
-                        format!("{length} mins")
-                    } else if length == 60 {
-                        "1 hr".to_owned()
-                    } else if length % 60 == 0 {
-                        format!("{} hrs", length / 60)
-                    } else {
-                        format!("{} hrs", f64::from(length) / 60.0)
-                    };
-                    format!("{shown} ({length})")
-                }
-                None => shown,
+/// The times the editor's list offers, as minutes from the start of the start's day,
+/// with what the list says. A start (or an end on another day) gets every quarter of
+/// the day. An end on the start's day gets the web's list: from the start itself
+/// ("0 mins"), every quarter up to an hour, then every half hour on past midnight up
+/// to 23.5 hours, each with how long the event would be.
+fn time_choices(after: Option<(u32, u32)>, twelve_hour: bool) -> Vec<(u32, String)> {
+    let shown = |minutes: u32| {
+        let minutes = minutes % (24 * 60);
+        clock_text(minutes / 60, minutes % 60, twelve_hour)
+    };
+    let Some((hour, minute)) = after else {
+        return (0..24 * 60).step_by(15).map(|m| (m, shown(m))).collect();
+    };
+    let start = hour * 60 + minute;
+    let lengths = (0..60).step_by(15).chain((60..=23 * 60 + 30).step_by(30));
+    lengths
+        .map(|length| {
+            let words = match length {
+                0..60 => format!("{length} mins"),
+                60 => "1 hr".to_owned(),
+                _ if length % 60 == 0 => format!("{} hrs", length / 60),
+                _ => format!("{} hrs", f64::from(length) / 60.0),
             };
-            (value, label)
+            (
+                start + length,
+                format!("{} ({words})", shown(start + length)),
+            )
         })
         .collect()
 }
@@ -1713,7 +1711,9 @@ struct View {
     /// The editor's small month: a day of the month it shows. And the times its list
     /// offers, as they go into the field.
     picker_month: Cell<NaiveDate>,
-    picker_times: RefCell<Vec<String>>,
+    picker_times: RefCell<Vec<u32>>,
+    /// Whether the open list of times counts from the start (an end's lengths).
+    picker_from_start: Cell<bool>,
     picker_days: Rc<VecModel<MiniDay>>,
     /// The date of each of `picker_days`, as drawn: what a click picks, whatever
     /// changed in the settings since.
@@ -2453,10 +2453,16 @@ impl View {
                         .ok()
                         .map(|t| (t.hour(), t.minute()))
                 };
-                // An end on the start's day lists the times after the start.
-                let after = (field == 4 && date_of(&form.start_date) == date_of(&form.end_date))
+                // An end within a day of the start lists the lengths from the start, as
+                // the web's list does (on into the next day).
+                let days = match (date_of(&form.start_date), date_of(&form.end_date)) {
+                    (Some(start), Some(end)) => Some((end - start).num_days()),
+                    _ => None,
+                };
+                let after = (field == 4 && matches!(days, Some(0 | 1)))
                     .then(|| time_of(&form.start_time))
                     .flatten();
+                self.picker_from_start.set(after.is_some());
                 let choices = time_choices(after, prefs().twelve_hour);
                 let labels: Vec<SharedString> =
                     choices.iter().map(|(_, label)| label.into()).collect();
@@ -2469,11 +2475,17 @@ impl View {
                 } else {
                     &form.end_time
                 };
+                let later = if after.is_some() {
+                    days.unwrap_or(0) as u32
+                } else {
+                    0
+                };
+                let current = time_of(current).map(|(h, m)| later * 24 * 60 + h * 60 + m);
                 let at = self
                     .picker_times
                     .borrow()
                     .iter()
-                    .position(|value| value == current.trim())
+                    .position(|value| Some(*value) == current)
                     .unwrap_or(0);
                 ui.set_picker_time_row(at as i32);
             }
@@ -2517,7 +2529,23 @@ impl View {
                 None => return,
             },
             _ => match self.picker_times.borrow().get(index.max(0) as usize) {
-                Some(value) => value.into(),
+                Some(&minutes) => {
+                    // In the list of lengths the end's day follows: past midnight, the
+                    // next day.
+                    let later = i64::from(minutes / (24 * 60));
+                    if field == 4
+                        && self.picker_from_start.get()
+                        && let Ok(start) =
+                            NaiveDate::parse_from_str(form.start_date.trim(), "%Y-%m-%d")
+                    {
+                        form.end_date = (start + Duration::days(later))
+                            .format("%Y-%m-%d")
+                            .to_string()
+                            .into();
+                    }
+                    let minutes = minutes % (24 * 60);
+                    format!("{}:{:02}", minutes / 60, minutes % 60).into()
+                }
                 None => return,
             },
         };
@@ -4228,6 +4256,7 @@ pub fn run(hidden: bool) -> Result<()> {
         editor_move_calendars: RefCell::default(),
         picker_month: Cell::new(Utc::now().with_timezone(&zone).date_naive()),
         picker_times: RefCell::default(),
+        picker_from_start: Cell::new(false),
         picker_days: Rc::default(),
         picker_dates: RefCell::default(),
         reminders: RefCell::new(Reminders {
@@ -5374,22 +5403,30 @@ mod tests {
     }
 
     #[test]
-    fn the_time_list_counts_quarters_and_for_an_end_the_length() {
+    fn the_time_list_is_the_webs_for_a_start_and_an_end() {
         let starts = time_choices(None, false);
         assert_eq!(starts.len(), 96);
-        assert_eq!(starts[0], ("0:00".to_owned(), "0:00".to_owned()));
-        assert_eq!(starts[38], ("9:30".to_owned(), "9:30".to_owned()));
-        let ends = time_choices(Some((9, 30)), true);
-        assert_eq!(ends[0], ("9:45".to_owned(), "9:45am (15 mins)".to_owned()));
+        assert_eq!(starts[0], (0, "0:00".to_owned()));
+        assert_eq!(starts[38], (9 * 60 + 30, "9:30".to_owned()));
+        // As read in the web's editor for a start at 11:30am.
+        let ends = time_choices(Some((11, 30)), true);
+        let labels: Vec<&str> = ends.iter().map(|(_, l)| l.as_str()).collect();
         assert_eq!(
-            ends[2],
-            ("10:15".to_owned(), "10:15am (45 mins)".to_owned())
+            labels[..7],
+            [
+                "11:30am (0 mins)",
+                "11:45am (15 mins)",
+                "12pm (30 mins)",
+                "12:15pm (45 mins)",
+                "12:30pm (1 hr)",
+                "1pm (1.5 hrs)",
+                "1:30pm (2 hrs)"
+            ]
         );
-        assert_eq!(ends[3].1, "10:30am (1 hr)");
-        assert_eq!(ends[4].1, "10:45am (1.25 hrs)");
-        assert_eq!(ends[5].1, "11am (1.5 hrs)");
-        assert_eq!(ends[7].1, "11:30am (2 hrs)");
-        assert_eq!(ends.last().unwrap().0, "23:45");
+        assert_eq!(labels.last(), Some(&"11am (23.5 hrs)"));
+        assert!(labels.contains(&"12am (12.5 hrs)"));
+        // Past midnight the minutes count on into the next day.
+        assert_eq!(ends.last().unwrap().0, 11 * 60 + 30 + 23 * 60 + 30);
     }
 
     #[test]
