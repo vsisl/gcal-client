@@ -3,3 +3,4 @@ target/
 spikes/*/target/
 __pycache__/
 .playwright-mcp/
+packaging/flatpak/generated/

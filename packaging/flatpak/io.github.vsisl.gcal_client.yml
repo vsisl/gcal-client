@@ -1,0 +1,61 @@
+# The Flatpak of gcal-client. Build it with packaging/flatpak/build.sh, which first
+# downloads the crates (cargo vendor): the build itself runs without network.
+app-id: io.github.vsisl.gcal_client
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: gcal-client
+finish-args:
+  # The window: Wayland, or X11 where there is no Wayland; OpenGL for drawing.
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # Google's servers, and the sign-in's answer, which the browser sends to a port on
+  # localhost.
+  - --share=network
+  # Reminders: the app talks to the notification service itself, because it needs the
+  # clicks on a notification (worker.rs).
+  - --talk-name=org.freedesktop.Notifications
+  # The tray icon (StatusNotifierItem, through Slint and ksni). ksni claims the name
+  # StatusNotifierItem-<process id>-<count>; in the sandbox the app is process 2 and
+  # has one tray icon.
+  - --talk-name=org.kde.StatusNotifierWatcher
+  - --own-name=org.kde.StatusNotifierItem-2-1
+  # Nothing for the keyring (oo7 uses the Secret portal), the browser (the OpenURI
+  # portal) or starting at login (the Background portal).
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/gcal-client/cargo
+modules:
+  - name: gcal-client
+    buildsystem: simple
+    build-commands:
+      # The sign-in key, if build.sh was given one: only the file's name is in the
+      # manifest that flatpak-builder puts into the app, not what it holds.
+      - set -a && . packaging/flatpak/generated/key.env && set +a &&
+        cargo --offline
+        --config 'source.crates-io.replace-with="vendored-sources"'
+        --config 'source.vendored-sources.directory="packaging/flatpak/generated/vendor"'
+        build --release --locked -p gcal-client
+      - install -Dm755 target/release/gcal-client /app/bin/gcal-client
+      - install -Dm644 packaging/io.github.vsisl.gcal_client.desktop /app/share/applications/io.github.vsisl.gcal_client.desktop
+      - install -Dm644 packaging/io.github.vsisl.gcal_client.metainfo.xml /app/share/metainfo/io.github.vsisl.gcal_client.metainfo.xml
+      - install -Dm644 packaging/io.github.vsisl.gcal_client.svg /app/share/icons/hicolor/scalable/apps/io.github.vsisl.gcal_client.svg
+      - install -Dm644 packaging/io.github.vsisl.gcal_client.png /app/share/icons/hicolor/256x256/apps/io.github.vsisl.gcal_client.png
+    sources:
+      # The working tree as it is, so that a local build has local changes too. What
+      # the build does not need stays out; target/ also holds build.sh's own folders.
+      - type: dir
+        path: ../..
+        skip:
+          - .git
+          - .idea
+          - target
+          - spikes
+          - screenshots
+          - tools
+          - plans
