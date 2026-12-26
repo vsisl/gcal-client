@@ -8,17 +8,22 @@ installed, updates come from there through `flatpak update`, GNOME Software or D
 |---|---|
 | Manifest | `io.github.vsisl.gcal_client.yml` |
 | Local build | `build.sh <bundle file>` (needs Flatpak Builder and Flathub as a remote) |
+| Repository and bundles from the builds | `make-repo.sh` (used by the workflow; can be run locally with a throwaway key) |
 | Public signing key | `repo.asc` |
-| Private signing key | the repository's Actions setting `FLATPAK_GPG_PRIVATE_KEY`, and the owner's backup |
+| Private signing key | `FLATPAK_GPG_PRIVATE_KEY` in the GitHub environment `flatpak-signing`, which only tags `v*` may use; and the owner's backup |
 | Repository | `https://flatpak.vaclavsisl.cz/repo/`, on this project's GitHub Pages |
-| Built and published by | `.github/workflows/release.yml`: jobs `flatpak`, `flatpak-repo`, `pages` |
+| Built and published by | `.github/workflows/release.yml`: jobs `flatpak`, `flatpak-repo` (or `flatpak-repo-trial`), `pages` |
 
 ## How a release reaches users
 
 1. `flatpak` builds each processor's app into an OSTree repository, installs an
    unsigned bundle on the runner and checks that it starts.
-2. `flatpak-repo` puts both processors in one repository, signs every commit and the
-   summary, and makes the bundles. Each bundle names the repository's address and key.
+2. On a tag, `flatpak-repo` puts both processors in one repository, signs every commit
+   and the summary, and makes the bundles. Each bundle names the repository's address
+   and key. It checks that the key is the one in `repo.asc`. Every other build runs the
+   same steps in `flatpak-repo-trial`, with a key made for that run, and publishes
+   nothing: the real key never reaches a branch's run, whose workflow anyone with a
+   branch could change.
 3. On a tag, `publish` attaches the bundles to the GitHub release. Then `pages` deploys
    the repository with the files that add it (`gcal-client.flatpakrepo`,
    `io.github.vsisl.gcal_client.flatpakref`).
