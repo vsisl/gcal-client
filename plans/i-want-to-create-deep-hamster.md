@@ -43,6 +43,10 @@ Decided by the user:
   as GitHub releases, with update information so that Gear Lever keeps it up to date. It
   needs no sandbox work and no store review. A Flatpak (Flathub) later; token storage
   already goes through `oo7`, which works in the sandbox too.
+  *2026-12-26: the Flatpak is a `.flatpak` file on each release, updated from the app's
+  own signed repository on GitHub Pages (`plans/let-s-publish-the-app-happy-pudding.md`).
+  Not Flathub: its rules forbid AI-written manifests and AI-made pull requests, and its
+  public builds cannot carry the sign-in key.*
 - **Languages:** English, with every interface string marked for translation from day one (`@tr`);
   dates, times and week start follow settings/locale.
 - **Privacy:** the app talks only to Google. No statistics, crash reporting or update checks;
@@ -144,8 +148,8 @@ packaging and Flathub submission, release CI injecting the official key, accessi
 *Brought forward in part (2026-11-16): the AppImage and its release workflow, the README for
 the public, the privacy policy and homepage, and the checklist for Google's review
 (`plans/google-review.md`). Google verified the app on 2026-12-21; releases carry its key
-and are built for x86_64 and arm64 (2026-12-21). Left: the name, the Flatpak, the
-accessibility pass.*
+and are built for x86_64 and arm64 (2026-12-21). The Flatpak, with its own repository
+for updates (2026-12-26). Left: the name, the accessibility pass.*
 
 **M9 — Windows and macOS** builds, keychains, installers.
 

@@ -33,8 +33,14 @@ Made by the owner; do not reopen them without being asked.
   (…/privacy) are on the owner's own domain, as Google's review requires, and are kept
   in the owner's website repository (`VS-des-website`), not here. A change of what the
   app reads from Google or keeps needs a change of the policy there.
-- Packaging: an AppImage first, published as GitHub releases and updated through
-  Gear Lever (`packaging/`, `.github/workflows/release.yml`); a Flatpak later.
+- Packaging: an AppImage, published as GitHub releases and updated through Gear Lever,
+  and a Flatpak (2026-12-26): a `.flatpak` file on each release that takes its updates
+  from the app's own signed repository on this project's GitHub Pages, at
+  `https://flatpak.vaclavsisl.cz/repo/` (`packaging/flatpak/`,
+  `.github/workflows/release.yml`). Not on Flathub: its rules forbid AI-written
+  manifests and AI-made pull requests, and its builds could not carry the sign-in key.
+  The repository's address and signing key must never change (see
+  `packaging/flatpak/README.md` for how to move either).
   English, with every string in `.slint` marked `@tr`.
 
 ## Working rules
@@ -83,10 +89,12 @@ requests.
 
 **Releases**
 - A release is a tag `v<version>` on `main`, with the same version in `Cargo.toml`
-  (`[workspace.package]`). The release workflow builds an AppImage for x86_64 and one
-  for aarch64 (each on a runner of its own processor), checks that each starts and, on
-  a tag, that it has the sign-in key built in, and attaches them and their `.zsync`
-  files to a GitHub release. Only the owner tags.
+  (`[workspace.package]`), and an entry for it in the metainfo's `<releases>`. The
+  release workflow builds an AppImage and a Flatpak for x86_64 and for aarch64 (each on
+  a runner of its own processor), checks that each starts and, on a tag, that it has
+  the sign-in key built in, and attaches them and the AppImages' `.zsync` files to a
+  GitHub release. After that it deploys the signed Flatpak repository to GitHub Pages.
+  Only the owner tags.
 - The AppImages are also built for every change that reaches `main` (kept with the run,
   not published), not for pull requests: it takes a quarter of an hour. A pull request
   that changes `packaging/` or the release workflow gets a build started by hand on
@@ -114,6 +122,7 @@ requests.
 | `crates/app/ui/app.slint` | The whole window |
 | `tools/e2e` | End-to-end scripts that drive the window against a test account |
 | `packaging` | The icon, the launcher's entry, the AppStream metadata, and the script that packs the AppImage |
+| `packaging/flatpak` | The Flatpak's manifest, its build script, the repository's public key, and how the repository works |
 | `screenshots` | The README's pictures, taken by `tools/demo` |
 | `tools/demo` | Made-up data (two accounts, no real ones) and the script that takes the README's screenshots from it; the script that drives the demo video for Google's review, and the one that blurs it |
 | `plans` | Design and per-milestone plans, and the owner's checklist for Google's review (kept off the website) |

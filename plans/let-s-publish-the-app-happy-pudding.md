@@ -18,7 +18,7 @@ So:
 - The bundle names our own signed Flatpak repository. After the first install, updates
   come from there automatically (`flatpak update`, GNOME Software, Discover).
 - The repository is static files on this project's **GitHub Pages**, made by the release
-  workflow. Its address is on the owner's domain: **`https://flatpak.vaclavsisl.cz/`**
+  workflow. Its address is on the owner's domain: **`https://flatpak.vaclavsisl.cz/repo/`**
   (CNAME → `vsisl.github.io`). The website's project page links to the download.
 - Moving to another domain later: publish the repo at the new address too, and set
   `flatpak build-update-repo --redirect-url=<new>` on the old one. Installed copies then
@@ -32,10 +32,10 @@ So:
 1. **Manifest** `packaging/flatpak/io.github.vsisl.gcal_client.yml`
    - Runtime and SDK `org.freedesktop.Platform//26.08` (newest; 25.08 is the older one),
      SDK extension `org.freedesktop.Sdk.Extension.rust-stable`, command `gcal-client`.
-   - Offline build (best practice): crates from `cargo-sources.json`, made by
-     `flatpak-cargo-generator.py` (flatpak-builder-tools, pinned commit + sha256, as the
-     workflow does with appimagetool). Generated from `Cargo.lock` at build time, not
-     committed, so it cannot go stale. `cargo --offline build --release -p gcal-client`.
+   - Offline build (best practice): `build.sh` fetches the crates with `cargo vendor`
+     (checked against `Cargo.lock`), the build runs `cargo --offline` on them. (Not
+     `flatpak-cargo-generator.py`: the owner did not want a script and Python packages
+     downloaded from outside.)
    - Installs the binary, `.desktop`, metainfo, SVG and 256px PNG icon from `packaging/`
      (same files as `build-appimage.sh`).
    - Sign-in key: a source `key.env` (gitignored; CI writes the two secrets into it,
@@ -91,7 +91,7 @@ So:
 ## What the owner does (cannot be done by me)
 
 - Make the signing key and store it (one-liner given at that step); public key is
-  committed as `packaging/flatpak/repo.gpg`. Secrets: `FLATPAK_GPG_PRIVATE_KEY`.
+  committed as `packaging/flatpak/repo.asc` (armored text, so no Git LFS). Secrets: `FLATPAK_GPG_PRIVATE_KEY`.
 - DNS: CNAME `flatpak.vaclavsisl.cz` → `vsisl.github.io`; Settings → Pages: source
   "GitHub Actions", custom domain, "Enforce HTTPS".
 - Website (`VS-des-website`): a "Flatpak" download link on the project page (I draft
