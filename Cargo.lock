@@ -1751,6 +1751,7 @@ name = "gcal-client"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "ashpd",
  "chrono",
  "chrono-tz",
  "dirs",

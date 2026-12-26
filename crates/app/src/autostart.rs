@@ -1,5 +1,8 @@
 //! Starting the app at login: an entry in the desktop's autostart folder
 //! (`~/.config/autostart`, the XDG way) that starts it with only its tray icon.
+//!
+//! In a Flatpak that folder is the sandbox's own, which the desktop never reads, so the
+//! Background portal is asked to write the entry instead.
 
 use std::path::{Path, PathBuf};
 
@@ -57,13 +60,81 @@ fn entry(program: &Path) -> Result<String> {
     ))
 }
 
-/// Whether the app is set to start at login.
-pub fn enabled() -> bool {
-    entry_path().is_ok_and(|path| path.exists())
+/// Whether the app runs as a Flatpak: the sandbox puts this file at its root.
+fn in_flatpak() -> bool {
+    Path::new("/.flatpak-info").exists()
 }
 
-/// Sets the app to start at login, or not.
+/// Where a Flatpak remembers its choice: the portal cannot be asked later whether the
+/// entry it wrote is still there.
+fn choice_path() -> Result<PathBuf> {
+    let config = dirs::config_dir().context("no configuration folder on this system")?;
+    Ok(config.join("gcal-client").join("start-at-login"))
+}
+
+/// Whether the app is set to start at login.
+pub fn enabled() -> bool {
+    let path = if in_flatpak() {
+        choice_path()
+    } else {
+        entry_path()
+    };
+    path.is_ok_and(|path| path.exists())
+}
+
+/// Sets the app to start at login, or not. It may wait for the user: the desktop can
+/// ask whether to allow it, so call it away from the window's thread.
 pub fn set(on: bool) -> Result<()> {
+    if in_flatpak() {
+        set_through_portal(on)
+    } else {
+        set_entry(on)
+    }
+}
+
+fn set_through_portal(on: bool) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let granted = runtime
+        .block_on(async {
+            let answer = ashpd::desktop::background::Background::request()
+                .reason("To show calendar reminders after you log in")
+                .auto_start(on)
+                .command(["gcal-client", "--hidden"])
+                .send()
+                .await?
+                .response()?;
+            anyhow::Ok(answer.auto_start())
+        })
+        .context("the desktop did not allow it, or could not be asked")?;
+    check_answer(on, granted)?;
+    remember(&choice_path()?, on)
+}
+
+/// The portal answers with what it did, which may be less than was asked for.
+fn check_answer(asked: bool, granted: bool) -> Result<()> {
+    if asked && !granted {
+        anyhow::bail!(
+            "the desktop did not allow it; you can allow it in the system settings for apps"
+        );
+    }
+    Ok(())
+}
+
+fn remember(path: &Path, on: bool) -> Result<()> {
+    if on {
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        std::fs::write(path, "")?;
+    } else if path.exists() {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+fn set_entry(on: bool) -> Result<()> {
     let path = entry_path()?;
     if on {
         if let Some(folder) = path.parent() {
@@ -110,5 +181,25 @@ mod tests {
         let percent = entry(Path::new("/x/100%u")).unwrap();
         assert!(percent.contains("Exec=\"/x/100%%u\" --hidden"), "{percent}");
         assert!(entry(Path::new("/x/a\nHidden=true")).is_err());
+    }
+
+    #[test]
+    fn a_refusal_by_the_portal_is_an_error_only_when_starting_at_login_was_asked_for() {
+        assert!(check_answer(true, true).is_ok());
+        assert!(check_answer(true, false).is_err());
+        assert!(check_answer(false, false).is_ok());
+        assert!(check_answer(false, true).is_ok());
+    }
+
+    #[test]
+    fn the_choice_is_remembered_and_forgotten() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("gcal-client").join("start-at-login");
+        remember(&path, true).unwrap();
+        assert!(path.exists());
+        remember(&path, true).unwrap();
+        remember(&path, false).unwrap();
+        assert!(!path.exists());
+        remember(&path, false).unwrap();
     }
 }

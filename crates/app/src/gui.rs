@@ -5125,12 +5125,24 @@ pub fn run(hidden: bool) -> Result<()> {
     ui.on_start_at_login_chosen({
         let view = view.clone();
         move |on| {
-            if let Err(error) = crate::autostart::set(on) {
-                view.show_error(&error.context("starting at login could not be set"));
-                if let Some(ui) = view.ui.upgrade() {
-                    ui.set_start_at_login(crate::autostart::enabled());
+            // In a Flatpak the desktop may ask the user first: the window must go on
+            // drawing meanwhile.
+            let (answer, answered) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = answer.send(crate::autostart::set(on));
+            });
+            let view = view.clone();
+            let _ = slint::spawn_local(async move {
+                let result = answered
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("the attempt ended unexpectedly")));
+                if let Err(error) = result {
+                    view.show_error(&error.context("starting at login could not be set"));
+                    if let Some(ui) = view.ui.upgrade() {
+                        ui.set_start_at_login(crate::autostart::enabled());
+                    }
                 }
-            }
+            });
         }
     });
 
