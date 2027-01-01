@@ -59,10 +59,29 @@ Homepage: <https://www.vaclavsisl.cz/projects/gcal-client>.
 
 ## Install
 
-1. Download the AppImage for your processor from the
-   [latest release](https://github.com/vsisl/gcal-client/releases/latest):
-   `gcal-client-<version>-x86_64.AppImage` for Intel and AMD, or
-   `gcal-client-<version>-aarch64.AppImage` for arm64 (`uname -m` tells which).
+Two ways, both from the
+[latest release](https://github.com/vsisl/gcal-client/releases/latest). Pick the file for
+your processor: `x86_64` for Intel and AMD, `aarch64` for arm64 (`uname -m` tells which).
+
+### Flatpak
+
+1. Download `gcal-client-<version>-<processor>.flatpak`.
+2. Open it with your software centre (GNOME Software, Discover), or install it from a
+   terminal (with the name of the file you downloaded):
+
+   ```sh
+   flatpak install --user gcal-client-0.4.0-x86_64.flatpak
+   ```
+
+Install it once: later versions **arrive as ordinary updates** (software centre or
+`flatpak update`), from the app's own Flatpak repository at `flatpak.vaclavsisl.cz`.
+The app is not on Flathub; the base it runs on (the Freedesktop runtime) comes from
+there, so Flathub must be known to Flatpak, as it is on most distributions:
+`flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo`.
+
+### AppImage
+
+1. Download `gcal-client-<version>-<processor>.AppImage`.
 2. Either open it with [Gear Lever](https://flathub.org/apps/it.mijorus.gearlever), which
    adds it to your applications and **keeps it up to date** (it finds new releases by
    itself), or make it executable and start it (with the name of the file you downloaded):
@@ -74,6 +93,9 @@ Homepage: <https://www.vaclavsisl.cz/projects/gcal-client>.
 
 It needs a 64-bit Linux desktop (Wayland or X11) with a keyring such as GNOME Keyring or
 KWallet, where it keeps the accounts' sign-ins.
+
+The Flatpak and the AppImage keep their data apart: moving from one to the other means
+adding the accounts again (the calendars then sync again).
 
 ## Using it
 
@@ -142,8 +164,12 @@ shows what it fetched last and lets you change nothing until the connection is b
 | A copy of your calendars, and the app's settings | `~/.local/share/gcal-client/cache.db` |
 | Starting at login, if you chose it | `~/.config/autostart/io.github.vsisl.gcal_client.desktop` |
 
+The Flatpak keeps the first and the third under
+`~/.var/app/io.github.vsisl.gcal_client/` (`config/…` and `data/…`), and the sign-ins in a
+keyring of its own that the desktop unlocks for it.
+
 The app talks to Google and to nothing else: no statistics, no crash reports, no update
-checks. Removing an account in the app deletes its sign-in and its cached data.
+checks. (Updates of the Flatpak are looked for by Flatpak itself, not by the app.) Removing an account in the app deletes its sign-in and its cached data.
 
 ### From the terminal
 

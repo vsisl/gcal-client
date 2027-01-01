@@ -5124,13 +5124,25 @@ pub fn run(hidden: bool) -> Result<()> {
     ui.set_start_at_login(crate::autostart::enabled());
     ui.on_start_at_login_chosen({
         let view = view.clone();
+        // In a Flatpak the desktop may ask the user first: the window must go on
+        // drawing meanwhile, and the changes must happen in the order chosen.
+        let requests = crate::autostart::Requests::start(crate::autostart::set);
         move |on| {
-            if let Err(error) = crate::autostart::set(on) {
-                view.show_error(&error.context("starting at login could not be set"));
+            let answered = requests.ask(on);
+            let view = view.clone();
+            let _ = slint::spawn_local(async move {
+                let result = answered
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("the attempt ended unexpectedly")));
+                if let Err(error) = result {
+                    view.show_error(&error.context("starting at login could not be set"));
+                }
+                // What is set now, which is what the box shows once the last change
+                // asked for is done.
                 if let Some(ui) = view.ui.upgrade() {
                     ui.set_start_at_login(crate::autostart::enabled());
                 }
-            }
+            });
         }
     });
 

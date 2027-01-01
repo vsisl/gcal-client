@@ -28,4 +28,5 @@ close behaviour, start-at-login).
 - The tray menu, closing the window through the window manager, and a real login were
   not driven by a script (the test server cannot); the tray's registration and the
   autostart file were checked.
-- A Flatpak will need the notification and tray permissions (later).
+- A Flatpak will need the notification and tray permissions (later). *Done 2026-12-26: the
+  manifest has them, and starting at login goes through the Background portal there.*

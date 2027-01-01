@@ -15,6 +15,9 @@ ui-testing = ["slint/mcp"]
 
 [dependencies]
 anyhow = "1.0.104"
+# Already in the build through oo7: in a Flatpak, starting at login is asked of the
+# Background portal.
+ashpd = { version = "0.14.0", default-features = false, features = ["background", "tokio"] }
 chrono = "0.4.45"
 chrono-tz = "0.10.4"
 dirs = "7.0.0"

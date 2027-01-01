@@ -20,8 +20,52 @@
     </p>
   </description>
   <launchable type="desktop-id">io.github.vsisl.gcal_client.desktop</launchable>
-  <url type="homepage">https://github.com/vsisl/gcal-client</url>
+  <url type="homepage">https://www.vaclavsisl.cz/projects/gcal-client</url>
   <url type="bugtracker">https://github.com/vsisl/gcal-client/issues</url>
+  <url type="vcs-browser">https://github.com/vsisl/gcal-client</url>
+  <!-- The pictures are kept with Git LFS: GitHub serves them from its media address.
+       They are taken at a tag, so that a later change cannot alter a release's page. -->
+  <screenshots>
+    <screenshot type="default">
+      <caption>The week with the calendars of two accounts</caption>
+      <image>https://media.githubusercontent.com/media/vsisl/gcal-client/v0.3.0/screenshots/week.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>The month</caption>
+      <image>https://media.githubusercontent.com/media/vsisl/gcal-client/v0.3.0/screenshots/month.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>The details of an event</caption>
+      <image>https://media.githubusercontent.com/media/vsisl/gcal-client/v0.3.0/screenshots/details.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Editing an event</caption>
+      <image>https://media.githubusercontent.com/media/vsisl/gcal-client/v0.3.0/screenshots/editor.png</image>
+    </screenshot>
+  </screenshots>
+  <!-- The icon's colours. -->
+  <branding>
+    <color type="primary" scheme_preference="light">#e8eaf6</color>
+    <color type="primary" scheme_preference="dark">#2f3a8f</color>
+  </branding>
+  <!-- Newest first. A release adds its entry here, with the date of its tag. -->
+  <releases>
+    <release version="0.3.0" date="2026-12-25">
+      <description>
+        <p>Custom repeat rules, moving events between calendars, and opening an event from its notification.</p>
+      </description>
+    </release>
+    <release version="0.2.0" date="2026-12-22">
+      <description>
+        <p>Closer to the web interface: its look, notifications and a tray icon, search, calendars, and the date and time pickers.</p>
+      </description>
+    </release>
+    <release version="0.1.0" date="2026-12-21">
+      <description>
+        <p>First release: several accounts in one view, editing, guests and invitations.</p>
+      </description>
+    </release>
+  </releases>
   <content_rating type="oars-1.1"/>
   <provides>
     <binary>gcal-client</binary>

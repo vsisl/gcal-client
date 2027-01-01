@@ -138,11 +138,197 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  flatpak:
+    # The Flatpak, one per processor, each built natively, into an OSTree repository
+    # (the form updates are served in) and an unsigned bundle to try. The build runs
+    # offline in the Freedesktop SDK; build.sh fetches the crates before it.
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    name: flatpak (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          lfs: true
+      - name: Version
+        id: version
+        run: |
+          version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "The tag $GITHUB_REF_NAME does not match the version $version in Cargo.toml." >&2
+            exit 1
+          fi
+      - name: Install Flatpak and its build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder appstream desktop-file-utils dbus
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+      - name: Check the desktop entry and the metainfo
+        run: |
+          desktop-file-validate packaging/*.desktop
+          appstreamcli validate --pedantic --no-net packaging/*.metainfo.xml
+      # Only for `cargo vendor`; the app is built with the SDK's Rust.
+      - name: Install the Rust toolchain
+        run: rustup show
+      - name: Build
+        env:
+          # The sign-in key, as for the AppImage (see there). Given to this step only.
+          GCAL_CLIENT_ID: ${{ secrets.GCAL_CLIENT_ID }}
+          GCAL_CLIENT_SECRET: ${{ secrets.GCAL_CLIENT_SECRET }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: packaging/flatpak/build.sh "dist/gcal-client-$VERSION-$ARCH-unsigned.flatpak"
+      - name: Install the bundle and start it
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          flatpak install --user -y --noninteractive "dist/gcal-client-$VERSION-$ARCH-unsigned.flatpak"
+          # A session bus of its own: the runner has none, and flatpak run wants one.
+          dbus-run-session -- flatpak run io.github.vsisl.gcal_client --version | tee version.txt
+          grep -Fx "gcal-client $VERSION" version.txt
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            grep -Fx "sign-in key: built in" version.txt
+          fi
+      # The repository as one file: an artifact would lose its files' modes.
+      - name: Pack the repository
+        run: tar -C target/flatpak -cf "dist/flatpak-repo-$ARCH.tar" repo
+      - name: Keep the Flatpak with this run
+        uses: actions/upload-artifact@v7
+        with:
+          name: gcal-client-flatpak-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  flatpak-repo:
+    # Both processors in one repository, signed, and the bundles users download, which
+    # name that repository and its key so that updates come from there. Only a tag
+    # signs with the real key: whoever has it can push an update to every installed
+    # copy. The key is kept in the environment "flatpak-signing", which only tags v*
+    # may use, so a run on a branch cannot read it even if its workflow is changed.
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: flatpak
+    runs-on: ubuntu-24.04
+    environment: flatpak-signing
+    env:
+      # Where installed copies look for updates. It must never change: see
+      # packaging/flatpak/README.md for how to move it.
+      REPO_URL: https://flatpak.vaclavsisl.cz/repo/
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Flatpak and OSTree
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak ostree
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: gcal-client-flatpak-*
+          merge-multiple: true
+          path: in
+      - name: Import the signing key
+        env:
+          FLATPAK_GPG_PRIVATE_KEY: ${{ secrets.FLATPAK_GPG_PRIVATE_KEY }}
+        run: |
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          printf '%s\n' "$FLATPAK_GPG_PRIVATE_KEY" | gpg --batch --import
+          key=$(gpg --list-keys --with-colons | awk -F: '/^fpr:/ { print $10; exit }')
+          test -n "$key"
+          # The key in the repository is the one users were told about: a different
+          # key here would publish bundles that cannot update.
+          committed=$(gpg --show-keys --with-colons packaging/flatpak/repo.asc | awk -F: '/^fpr:/ { print $10; exit }')
+          test "$key" = "$committed"
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+          echo "KEY=$key" >> "$GITHUB_ENV"
+      - name: Merge, sign and make the bundles
+        run: packaging/flatpak/make-repo.sh in site dist "${GITHUB_REF_NAME#v}"
+      - name: Keep the bundles
+        uses: actions/upload-artifact@v7
+        with:
+          name: gcal-client-flatpak-signed
+          path: dist/*
+          if-no-files-found: error
+      - name: Keep the site
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+  flatpak-repo-trial:
+    # The same steps on every other build, signed with a key made for this run, so that
+    # a broken step is found before a tag. Nothing of it is published.
+    if: github.event_name != 'push' || github.ref_type != 'tag'
+    needs: flatpak
+    runs-on: ubuntu-24.04
+    env:
+      # Served on the runner itself, by the step that installs the signed bundle.
+      REPO_URL: http://127.0.0.1:8899/repo/
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Flatpak and OSTree
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak ostree
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: gcal-client-flatpak-*
+          merge-multiple: true
+          path: in
+      - name: Make a key for this run
+        run: |
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --passphrase '' --quick-gen-key "trial key, not for publishing" rsa3072 sign 1d
+          key=$(gpg --list-keys --with-colons | awk -F: '/^fpr:/ { print $10; exit }')
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+          echo "KEY=$key" >> "$GITHUB_ENV"
+      - name: Merge, sign and make the bundles
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          packaging/flatpak/make-repo.sh in site dist "$version"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      # What a user does, against the repository served here: the bundle must install,
+      # name the repository, and trust its key; a repository signed with another key
+      # must be refused. (A real update needs two different builds: tested by hand.)
+      - name: Install the signed bundle and check the repository
+        shell: bash
+        run: |
+          (cd site && exec python3 -m http.server 8899 --bind 127.0.0.1 > /dev/null 2>&1) &
+          for _ in $(seq 20); do curl -fs "${REPO_URL}config" > /dev/null && break; sleep 0.5; done
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive "dist/gcal-client-$VERSION-x86_64.flatpak"
+          origin=$(flatpak info --user io.github.vsisl.gcal_client | awk '/Origin:/ { print $2 }')
+          flatpak remotes --user --columns=name,url | grep -F "$REPO_URL"
+          # Reads the summary, whose signature is checked against the bundle's key.
+          flatpak remote-info --user "$origin" io.github.vsisl.gcal_client
+          flatpak update --user -y --noninteractive io.github.vsisl.gcal_client
+          export GNUPGHOME="$RUNNER_TEMP/other-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --passphrase '' --quick-gen-key "another key" rsa3072 sign 1d
+          other=$(gpg --list-keys --with-colons | awk -F: '/^fpr:/ { print $10; exit }')
+          flatpak build-update-repo --gpg-sign="$other" site/repo
+          if flatpak remote-info --user "$origin" io.github.vsisl.gcal_client; then
+            echo "A repository signed with another key was accepted." >&2
+            exit 1
+          fi
+
   publish:
     # Only a pushed tag publishes. A run started by hand keeps its AppImage with the
     # run, even when it is started on a tag.
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: appimage
+    needs: [appimage, flatpak-repo]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -153,18 +339,55 @@ jobs:
           pattern: gcal-client-appimage-*
           merge-multiple: true
           path: dist
+      # The signed bundles, which take their updates from the repository on Pages.
+      - uses: actions/download-artifact@v8
+        with:
+          name: gcal-client-flatpak-signed
+          path: dist
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-        # Exactly the four files of this version, named: a release that lacks one
+        # Exactly the six files of this version, named: a release that lacks one
         # processor would leave its users without updates, so it is not published.
         run: |
           version=${GITHUB_REF_NAME#v}
           files=()
           for arch in x86_64 aarch64; do
-            for file in "gcal-client-$version-$arch.AppImage" "gcal-client-$version-$arch.AppImage.zsync"; do
+            for file in "gcal-client-$version-$arch.AppImage" "gcal-client-$version-$arch.AppImage.zsync" "gcal-client-$version-$arch.flatpak"; do
               test -f "dist/$file" || { echo "dist/$file is missing" >&2; exit 1; }
               files+=("dist/$file")
             done
           done
           gh release create "$GITHUB_REF_NAME" "${files[@]}" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+
+  pages:
+    # The Flatpak repository goes live after the release exists, so that a bundle on
+    # the release never names a version the repository does not have yet. Each tag
+    # deploys a fresh repository holding only the newest version: installed copies
+    # need no history to update.
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: publish
+    runs-on: ubuntu-latest
+    # Tags run side by side (the workflow's concurrency is per ref); deploys must not.
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      # Each deploy replaces the whole repository. An older tag whose run ends last, or
+      # a re-run of an old one, would take the newest version away from every
+      # installed copy.
+      - name: Only the newest release is deployed
+        run: |
+          newest=$(git ls-remote --tags --refs "https://github.com/$GITHUB_REPOSITORY" 'v*' | sed 's|.*refs/tags/||' | sort -V | tail -1)
+          if [ "$newest" != "$GITHUB_REF_NAME" ]; then
+            echo "$newest is newer than $GITHUB_REF_NAME: the repository is left as it is." >&2
+            exit 1
+          fi
+      - id: deploy
+        uses: actions/deploy-pages@v5
