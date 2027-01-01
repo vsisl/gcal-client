@@ -98,18 +98,54 @@ fn set_through_portal(on: bool) -> Result<()> {
         .build()?;
     let granted = runtime
         .block_on(async {
-            let answer = ashpd::desktop::background::Background::request()
-                .reason("To show calendar reminders after you log in")
-                .auto_start(on)
-                .command(["gcal-client", "--hidden"])
-                .send()
-                .await?
-                .response()?;
+            use ashpd::desktop::background::{BackgroundProxy, BackgroundRequestOptions};
+            // A connection of its own, which ends with this runtime. ashpd otherwise
+            // keeps one connection for the whole process, which the keyring (oo7) uses
+            // too; made on this short-lived runtime, it would stop working when the
+            // runtime ends, and a later sign-in could not reach the keyring.
+            let connection = zbus::Connection::session().await?;
+            let portal = BackgroundProxy::with_connection(connection).await?;
+            let options = BackgroundRequestOptions::default()
+                .set_reason("To show calendar reminders after you log in")
+                .set_auto_start(on)
+                .set_command(["gcal-client", "--hidden"]);
+            let answer = portal.request_background(None, options).await?.response()?;
             anyhow::Ok(answer.auto_start())
         })
         .context("the desktop did not allow it, or could not be asked")?;
     check_answer(on, granted)?;
     remember(&choice_path()?, on)
+}
+
+/// Changes of the setting, done one at a time in the order they were asked for. Each is
+/// done away from the window's thread, since the desktop may ask the user first; done
+/// each on a thread of its own, a quick "off" could finish before a slow "on" and the
+/// app would start at login although the last choice was "off".
+pub struct Requests {
+    queue: std::sync::mpsc::Sender<(bool, tokio::sync::oneshot::Sender<Result<()>>)>,
+}
+
+impl Requests {
+    /// Starts the thread that does the changes with `set` (`autostart::set` in the app).
+    pub fn start(set: impl Fn(bool) -> Result<()> + Send + 'static) -> Self {
+        let (queue, requests) =
+            std::sync::mpsc::channel::<(bool, tokio::sync::oneshot::Sender<Result<()>>)>();
+        std::thread::spawn(move || {
+            for (on, answer) in requests {
+                let _ = answer.send(set(on));
+            }
+        });
+        Self { queue }
+    }
+
+    /// Asks for a change. The answer comes once it and every change before it are done.
+    pub fn ask(&self, on: bool) -> tokio::sync::oneshot::Receiver<Result<()>> {
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        // The thread ends only with the app; if it is gone, the dropped sender makes
+        // the receiver report that.
+        let _ = self.queue.send((on, answer));
+        answered
+    }
 }
 
 /// The portal answers with what it did, which may be less than was asked for.
@@ -189,6 +225,28 @@ mod tests {
         assert!(check_answer(true, false).is_err());
         assert!(check_answer(false, false).is_ok());
         assert!(check_answer(false, true).is_ok());
+    }
+
+    #[test]
+    fn changes_are_done_in_the_order_they_were_asked_for() {
+        use std::sync::{Arc, Mutex};
+        let done = Arc::new(Mutex::new(Vec::new()));
+        let requests = Requests::start({
+            let done = done.clone();
+            move |on| {
+                // The first change ("on") is the slow one, as when the desktop asks.
+                if on {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                done.lock().unwrap().push(on);
+                Ok(())
+            }
+        });
+        let first = requests.ask(true);
+        let second = requests.ask(false);
+        assert!(second.blocking_recv().unwrap().is_ok());
+        assert!(first.blocking_recv().unwrap().is_ok());
+        assert_eq!(*done.lock().unwrap(), [true, false]);
     }
 
     #[test]
