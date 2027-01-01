@@ -24,6 +24,9 @@ finish-args:
   # has one tray icon.
   - --talk-name=org.kde.StatusNotifierWatcher
   - --own-name=org.kde.StatusNotifierItem-2-1
+  # "Export calendar" writes the .ics file into the Downloads folder, and only there.
+  # (The file-save portal would need no permission; see the issue about it.)
+  - --filesystem=xdg-download
   # Nothing for the keyring (oo7 uses the Secret portal), the browser (the OpenURI
   # portal) or starting at login (the Background portal).
 build-options:
