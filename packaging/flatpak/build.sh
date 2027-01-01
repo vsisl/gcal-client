@@ -44,6 +44,9 @@ for value in "$id_value" "$key_value"; do
         *[!A-Za-z0-9._-]*) echo "The sign-in key holds a character it should not." >&2; exit 1 ;;
     esac
 done
+# The file is needed only while flatpak-builder copies the sources; it goes when the
+# script ends, also after a failed build.
+trap 'rm -f "$generated/key.env"' EXIT
 umask 077
 if [ -n "$id_value" ] && [ -n "$key_value" ]; then
     printf 'GCAL_CLIENT_ID=%s\nGCAL_CLIENT_SECRET=%s\n' "$id_value" "$key_value" > "$generated/key.env"
