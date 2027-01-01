@@ -21,11 +21,12 @@ finish-args:
   - --talk-name=org.freedesktop.Notifications
   # The tray icon (StatusNotifierItem, through Slint and ksni). ksni claims the name
   # StatusNotifierItem-<process id>-<count>; in the sandbox the app is process 2 and
-  # has one tray icon.
+  # has one tray icon. (The icon shown again after being hidden asks for "-2-2",
+  # which this refuses: issue 46.)
   - --talk-name=org.kde.StatusNotifierWatcher
   - --own-name=org.kde.StatusNotifierItem-2-1
   # "Export calendar" writes the .ics file into the Downloads folder, and only there.
-  # (The file-save portal would need no permission; see the issue about it.)
+  # (The file-save portal would need no permission: issue 47.)
   - --filesystem=xdg-download
   # Nothing for the keyring (oo7 uses the Secret portal), the browser (the OpenURI
   # portal) or starting at login (the Background portal).
